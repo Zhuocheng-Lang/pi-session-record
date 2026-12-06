@@ -53,4 +53,27 @@ The suite never calls a model and needs no credentials. It works on temporary di
 2. Bump `version` in `package.json`.
 3. Commit, then push a tag: `git tag v0.1.0 && git push origin v0.1.0`.
 
-The `Publish` workflow refuses a tag that disagrees with `package.json`, skips a version the registry already holds, and runs `npm run verify` as `prepublishOnly` before uploading. It authenticates through npm Trusted Publishing when that is configured, and through the `NPM_TOKEN` secret otherwise.
+The `Publish` workflow refuses a tag that disagrees with `package.json`, skips a version the registry already holds, and runs `npm run verify` as `prepublishOnly` before uploading. It authenticates through npm Trusted Publishing when that is configured, and through the `NPM_TOKEN` secret otherwise. Trusted Publishing cannot be configured for a name that has never been published, so the first release uses one of the two routes below.
+
+### Staged release, with 2FA deferred
+
+`npm stage publish` uploads the tarball without publishing it. The version goes live only when a maintainer approves it with proof of presence, so the credential that performs the upload does not need a 2FA bypass:
+
+```sh
+npm pack --pack-destination /tmp/release          # freeze the exact artifact
+npm stage publish /tmp/release/pi-session-record-<version>.tgz --access public
+npm stage list                                    # prints the stage id
+npm stage approve <stage-id>                      # 2FA prompt, then published
+npm stage reject <stage-id>                       # discard a staged version
+```
+
+Staged publishing also works for a package name the registry has never seen, which is why it fits the first release. Record `shasum` from `npm pack` next to the tarball: the staged version is the bytes that were uploaded, and the checksum is what ties an approval to a verified build.
+
+### Publish from the command line
+
+```sh
+npm login            # interactive; writes ~/.npmrc for this machine
+npm publish --access public
+```
+
+Use this only when the account asks for no proof of presence, or when you are already logged in with a token that is allowed to publish. A revoked or rotated token answers `E401` on `npm whoami`, and every later command fails with `ENEEDAUTH`; re-run `npm login` instead of adding a second `_authToken` line.
