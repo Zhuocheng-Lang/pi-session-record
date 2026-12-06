@@ -89,6 +89,13 @@ jobs:
         if: inputs.verify != true
         run: npm ci
 
+      # prepublishOnly runs npm run verify, which starts a real pi
+      # process. Without the CLI the host contract tests skip, so the
+      # release would be gated by less than CI checks on the same commit.
+      - name: Install the Pi host
+        if: inputs.verify != true
+        run: npm install --global @earendil-works/pi-coding-agent@1.8.0
+
       - name: Refuse a tag that disagrees with package.json
         if: inputs.verify != true && startsWith(github.ref, 'refs/tags/')
         run: |
