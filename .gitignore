@@ -6,10 +6,11 @@ dist/
 coverage/
 *.tsbuildinfo
 
-# Pi runtime state: async-shell logs and registry, and anything else a local
-# extension writes into the project. The agent store used by this package lives
-# in ~/.pi/agent/session-record/ and is never inside a repository.
-.pi/async-shell/
+# Pi runtime state: async-shell logs and registry, MCP configuration, and
+# anything else a local extension writes into the project. It is per-machine
+# configuration, not package content. The store this package owns lives in
+# ~/.pi/agent/session-record/ and is never inside a repository.
+.pi/
 
 # Package archives from npm pack
 *.tgz
