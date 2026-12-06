@@ -5,7 +5,7 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext } from '@earendil
 import { Type, type TSchema, type Static } from 'typebox';
 import { Value } from 'typebox/value';
 import { join } from 'node:path';
-import { resolveIdentity } from './core/storage.ts';
+import { TEXT_CAP, resolveIdentity } from './core/storage.ts';
 import { Notes } from './core/notes.ts';
 import { Traces } from './core/traces.ts';
 
@@ -51,10 +51,11 @@ const traceFields={kind:Type.Literal('trace'),sessionId:Type.String(),entryId:Ty
 const tracePreview={...traceFields,snippet:Type.String()};
 const traceHandle=Type.Object({...tracePreview,hits:Type.Array(Type.Object(tracePreview))});
 const traceDetail=Type.Object({sessionId:Type.String(),entryId:Type.Optional(Type.String()),found:Type.Boolean(),
-  parentSession:nullable(Type.String()),entries:Type.Array(Type.Object({...traceFields,focused:Type.Boolean(),text:Type.String(),
+  parentSession:nullable(Type.String()),omittedEntries:Type.Optional(Type.Integer({minimum:0})),
+  entries:Type.Array(Type.Object({...traceFields,focused:Type.Boolean(),text:Type.String(),
     textNextOffset:nullable(Type.Integer()),nestedCalls:Type.Optional(Type.Unknown()),nestedCallsChunk:Type.Optional(Type.String()),nestedCallsNextOffset:nullable(Type.Integer()),
     toolCalls:Type.Optional(Type.Array(Type.Record(Type.String(),Type.Unknown()))),toolCallsChunk:Type.Optional(Type.String()),toolCallsNextOffset:nullable(Type.Integer())}))});
-const results=Type.Object({notes:Type.Array(noteHandle),traces:Type.Array(traceHandle)});
+const results=Type.Object({notes:Type.Array(noteHandle),traces:Type.Array(traceHandle),omitted:Type.Optional(Type.Integer({minimum:0}))});
 const updateResult=Type.Union([noteDetail,Type.Object({id,purged:Type.Literal(true)}),Type.Object({purged:Type.Integer()})]);
 const format = (data:unknown) => JSON.stringify(data) ?? 'null';
 
@@ -85,15 +86,16 @@ export default function(pi:ExtensionAPI) {
   };
   function sync(ctx:ExtensionContext) {
     try {
-      if (!current && !ctx.sessionManager.getSessionFile()) { refresh(ctx); return; }
+      if (!current && !ctx.sessionManager.getSessionFile()) { refresh(ctx); return []; }
       const {notes,traces} = store(ctx);
       if (ctx.sessionManager.getSessionFile()) traces.sync(ctx.sessionManager);
-      notes.sync();
+      const broken = notes.sync();
       refresh(ctx);
-    } catch (error) { warn(ctx,error); }
+      return broken;
+    } catch (error) { warn(ctx,error); return []; }
   }
   pi.on('session_start',(_event,ctx)=>{warned=false; sync(ctx);});
-  pi.on('turn_end',(_event,ctx)=>sync(ctx));
+  pi.on('turn_end',(_event,ctx)=>{sync(ctx);});
   // Structural edits returned by other turn_end handlers are committed after the handlers return.
   pi.on('turn_start',(_event,ctx)=>syncTrace(ctx));
   pi.on('agent_end',(_event,ctx)=>syncTrace(ctx));
@@ -101,7 +103,7 @@ export default function(pi:ExtensionAPI) {
     if (!ctx.sessionManager.getSessionFile()) return;
     try { store(ctx).traces.sync(ctx.sessionManager); } catch(error) { warn(ctx,error); }
   }
-  pi.on('session_tree',(_event,ctx)=>sync(ctx));
+  pi.on('session_tree',(_event,ctx)=>{sync(ctx);});
   pi.on('session_shutdown',(_event,ctx)=>{
     try { sync(ctx); } finally {
       try { current?.traces.close?.(); } catch(error) { warn(ctx,error); }
@@ -120,18 +122,36 @@ export default function(pi:ExtensionAPI) {
         const structuredContent={ok:true as const,data};
         if (!Value.Check(outputSchema,structuredContent)) throw Error('Invalid record result');
         const text = format(data);
-        return {content:[{type:'text',text:text.length>12000 ? text.slice(0,12000)+'\n… truncated' : text}],structuredContent,details:{operation:name}};
+        // Every tool bounds itself below the cap. If one ever does not, the model gets a sentence it
+        // can act on instead of a JSON string cut in half, and scripts keep `structuredContent`.
+        const visible = text.length>TEXT_CAP ? format({ok:false,error:'Result exceeded '+TEXT_CAP+' characters; narrow the request'}) : text;
+        return {content:[{type:'text',text:visible}],structuredContent,details:{operation:name}};
       } catch (error) {
         const message = String(error).slice(0,512);
         return {content:[{type:'text',text:message}],structuredContent:{ok:false as const,error:message},details:{operation:name,error:message},isError:true};
       }
     }});
   }
-  tool('record_search','Search visible active notes and historical trace handles. Workspace traces require explicit workspace scope.',search,results,(p,ctx)=>{
+  tool('record_search','Search visible active notes and historical trace handles. Workspace traces require explicit workspace scope. Handles stay compact (one goal, three touched paths, no byte stamps) and omitted reports those the text cap left out.',search,results,(p,ctx)=>{
     const {notes,traces}=store(ctx);
-    return {notes:notes.search(p),traces:p.noteKind || p.scope==='global' ? [] : traces.search(p)};
+    const noteHits=notes.search(p), traceHits=p.noteKind || p.scope==='global' ? [] : traces.search(p);
+    // Notes and traces share one text cap. Drop the weakest traces first, then notes, and say how
+    // many handles were left out, so the JSON the model reads stays valid instead of being cut.
+    const keptNotes=[...noteHits], keptTraces=[...traceHits];
+    let hits=keptTraces.reduce((n,t)=>n+t.hits.length,0);
+    const size=()=>JSON.stringify({notes:keptNotes,traces:keptTraces}).length;
+    while (size()>TEXT_CAP-400) {
+      const last=keptTraces.at(-1);
+      if (last && last.hits.length>1) keptTraces.splice(-1,1,{...last,hits:last.hits.slice(0,-1)});
+      else if (keptTraces.length) keptTraces.pop();
+      else if (keptNotes.length) keptNotes.pop();
+      else break;
+      hits=keptTraces.reduce((n,t)=>n+t.hits.length,0);
+    }
+    const omitted=noteHits.length-keptNotes.length + (traceHits.reduce((n,t)=>n+t.hits.length,0)-hits);
+    return {...(omitted>0?{omitted}:{}),notes:keptNotes,traces:keptTraces};
   });
-  tool('record_read','Read a bounded note slice or a session branch window. The focused entry comes first with paged text and tool evidence; other window entries carry a 240-character preview, so read one by its entryId to page it. Use offset, nestedOffset, and toolOffset with the returned next offsets.',Type.Union([noteRead,traceRead]),Type.Union([noteDetail,traceDetail]),(p,ctx)=>{
+  tool('record_read','Read a bounded note slice or a session branch window. The focused entry comes first with paged text and tool evidence; other window entries carry counts and a 240-character preview, and omittedEntries reports what the text cap left out. Read a context entry by its entryId to page it. Use offset, nestedOffset, and toolOffset with the returned next offsets.',Type.Union([noteRead,traceRead]),Type.Union([noteDetail,traceDetail]),(p,ctx)=>{
     const {notes,traces}=store(ctx);
     return 'id' in p ? notes.read(p) : traces.read(p);
   });
@@ -156,11 +176,11 @@ export default function(pi:ExtensionAPI) {
       const target=words.join(' ');
       switch(action){
         case 'sync': {
-          sync(ctx);
+          const broken=sync(ctx);
           const dir=join(getAgentDir(),'sessions');
           const sessionDir=ctx.sessionManager.getSessionDir();
           const imported=await traces.importHistory(dir) + (sessionDir===dir ? 0 : await traces.importHistory(sessionDir));
-          ctx.ui.notify('History sync: '+format(imported),'info'); break;
+          ctx.ui.notify('History sync: '+format({imported,broken}),broken.length?'warning':'info'); break;
         }
         case 'rebuild': notes.rebuild(); traces.rebuild(); ctx.ui.notify('Rebuilt session record indexes','info'); break;
         case 'stats': ctx.ui.notify(format({realm:identity.realm,projectRoot:identity.projectRoot,notes:notes.stats(),traces:traces.stats()}),'info'); break;
@@ -182,9 +202,11 @@ export default function(pi:ExtensionAPI) {
         case 'search': {
           const query=action==='search' ? target || await ctx.ui.input('Search session records') : undefined;
           if(action==='search' && query===undefined) break;
-          const hits=notes.search(action==='pickup'?{noteKind:'handoff',limit:30}:{query,limit:30});
+          // A pending project handoff is what the footer counts, so it is listed before the wider ones.
+          const hits=notes.search(action==='pickup'?{noteKind:'handoff',limit:30}:{query,limit:30})
+            .sort((a,b)=>(a.scope==='project'?0:1)-(b.scope==='project'?0:1));
           const traceHits=action==='search'?traces.search({query,limit:15}):[];
-          const labels=[...hits.map((n)=>n.id+' '+n.title),...traceHits.map((t)=>t.sessionId+' '+t.entryId)];
+          const labels=[...hits.map((n)=>n.id+' ['+n.scope+'] '+n.title+' · '+n.freshness),...traceHits.map((t)=>t.sessionId+' '+t.entryId)];
           if (!labels.length) { ctx.ui.notify('No matching records','info'); break; }
           const selected=await ctx.ui.select('Session records',labels); if(!selected) break;
           const i=labels.indexOf(selected);
@@ -198,6 +220,9 @@ export default function(pi:ExtensionAPI) {
                 if(!next?.body) break;
                 content+=next.body;
               }
+              // A handoff anchored to files that moved or vanished is still usable, but never silently.
+              const stale=[...note.missingFiles,...note.modifiedFiles];
+              if(stale.length) ctx.ui.notify('Handoff anchor changed: '+stale.slice(0,3).join(', '),'warning');
               ctx.ui.setEditorText(content.slice(0,64000));
               if(note.totalLength>64000) ctx.ui.notify('Handoff clipped at 64,000 characters','warning');
             } else await ctx.ui.editor('View note (changes discarded)',format(note));
