@@ -4,6 +4,8 @@ All notable changes to pi-session-record are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-06
+
 ### Fixed
 
 - A note file that no longer parses no longer fails `sync` and every `record_save` in its realm, which also left unindexed files on disk. The file is skipped, `/record stats` lists it under `broken`, and `/record edit <id>` returns its source so the header can be repaired.

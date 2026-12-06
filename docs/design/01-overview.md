@@ -1,6 +1,6 @@
 ---
 kind: normative
-applies_to: 0.1.0
+applies_to: 0.1.1
 tracks:
   - src/core/storage.ts
   - src/extension.ts

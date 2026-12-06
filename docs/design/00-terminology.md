@@ -1,6 +1,6 @@
 ---
 kind: normative
-applies_to: 0.1.0
+applies_to: 0.1.1
 tracks:
   - src/core/storage.ts
   - src/extension.ts
@@ -8,7 +8,7 @@ tracks:
 
 # 00. Terminology
 
-This document fixes the vocabulary of `pi-session-record` at `0.1.0`. Each entry defines one term, states how the nearest neighboring concept differs, and lists the sections in `01-overview.md` that depend on the term.
+This document fixes the vocabulary of `pi-session-record` at `0.1.1`. Each entry defines one term, states how the nearest neighboring concept differs, and lists the sections in `01-overview.md` that depend on the term.
 
 Three rules govern every term in this series:
 

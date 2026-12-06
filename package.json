@@ -1,6 +1,6 @@
 {
   "name": "pi-session-record",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Searchable session traces and explicit engineering notes for Pi — realm-isolated history, byte-anchored freshness, and pull-only retrieval with zero prompt overhead.",
   "type": "module",
   "license": "MPL-2.0",

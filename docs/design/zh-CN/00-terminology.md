@@ -1,6 +1,6 @@
 ---
 kind: normative
-applies_to: 0.1.0
+applies_to: 0.1.1
 tracks:
   - src/core/storage.ts
   - src/extension.ts
@@ -8,7 +8,7 @@ tracks:
 
 # 00. 术语表
 
-本文固定 `pi-session-record` 在 `0.1.0` 的词汇。每个条目定义一个术语，说明它与最邻近概念的边界，并列出 `01-overview.md` 中依赖该术语的章节。
+本文固定 `pi-session-record` 在 `0.1.1` 的词汇。每个条目定义一个术语，说明它与最邻近概念的边界，并列出 `01-overview.md` 中依赖该术语的章节。
 
 三条规则约束本系列中的所有术语：
 
