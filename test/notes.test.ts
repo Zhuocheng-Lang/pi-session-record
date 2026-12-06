@@ -3,11 +3,13 @@
 
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync, utimesSync } from 'node:fs';
+import fs, { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync, utimesSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
+import { TEXT_CAP } from '../src/core/storage.ts';
 import { Notes } from '../src/core/notes.ts';
 
 function fixture(t: TestContext) {
@@ -171,4 +173,94 @@ test('simultaneous request replay publishes one Markdown note', async t => {
   const writes = await Promise.all(Array.from({ length: 4 }, () => run(process.execPath, args)));
   assert.equal(new Set(writes.map(w => w.stdout.trim())).size, 1);
   assert.deepEqual(notes.search().map(hit => hit.id), [writes[0].stdout.trim()]);
+});
+
+test('a note file that no longer parses never blocks the rest of its store', t => {
+  const { notes, cwd, root } = fixture(t);
+  const good = notes.save({ ...input, noteKind: 'handoff' }, session);
+  const broken = join(root, 'notes', 'rec_00000000.md');
+  writeFileSync(broken, '');
+  assert.deepEqual(notes.sync().map(row => row.id), ['rec_00000000']);
+  assert.match(notes.stats().broken[0].reason, /rec_00000000\.md/);
+  assert.equal(notes.handoffCount(), 1);
+  assert.deepEqual(notes.search().map(note => note.id), [good.id]);
+  const later = notes.save({ ...input, title: 'still saving' }, session);
+  assert.deepEqual(notes.search().map(note => note.id), [later.id, good.id]);
+  // The editor is the repair path: a broken header comes back verbatim and is accepted once fixed.
+  assert.equal(notes.editSource('rec_00000000'), '');
+  const repaired = { id: 'rec_00000000', noteKind: 'decision', title: 'repaired', files: [], tags: [],
+    scope: 'project', status: 'active', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+    supersedes: [], anchor: { sessionId: null, leafEntryId: null, cwd: null, projectRoot: cwd, vcs: null, fileStamps: [] } };
+  notes.editSource('rec_00000000', '---\n' + JSON.stringify(repaired) + '\n---\n\nrepaired body');
+  assert.equal(notes.read({ id: 'rec_00000000' }).body, 'repaired body');
+  assert.deepEqual(notes.stats().broken, []);
+});
+
+test('a header field outside its closed set is treated as a broken file', t => {
+  const { notes, root } = fixture(t);
+  const saved = notes.save({ ...input, noteKind: 'handoff' }, session);
+  const path = join(root, 'notes', saved.id + '.md');
+  writeFileSync(path, readFileSync(path, 'utf8').replace('"status":"active"', '"status":"done"'));
+  // Nothing outside the declared sets may reach a tool result, where it would fail the schema.
+  assert.deepEqual(notes.sync().map(row => row.id), [saved.id]);
+  assert.deepEqual(notes.search({ status: 'all' }), []);
+  assert.deepEqual(notes.stats().broken.map(row => row.id), [saved.id]);
+  notes.editSource(saved.id, readFileSync(path, 'utf8').replace('"status":"done"', '"status":"active"'));
+  assert.deepEqual(notes.search({ status: 'all' }).map(row => row.status), ['active']);
+  assert.deepEqual(notes.stats().broken, []);
+});
+
+test('a request key is answered inside its own project, not across the realm', t => {
+  const { notes, make } = fixture(t);
+  const sibling = make('school', 'two').notes;
+  const mine = notes.save({ ...input, request: 'handoff' }, session);
+  assert.equal(notes.save({ request: 'handoff' }, session).id, mine.id);
+  const theirs = sibling.save({ ...input, title: 'another project', request: 'handoff' }, session);
+  assert.notEqual(theirs.id, mine.id);
+  assert.deepEqual(sibling.search().map(note => note.id), [theirs.id]);
+  // Workspace scope is realm-wide, so one request key is one note for the whole realm.
+  const shared = notes.save({ ...input, scope: 'workspace', request: 'workspace-key' }, session);
+  assert.equal(sibling.save({ ...input, scope: 'workspace', title: 'ignored', request: 'workspace-key' }, session).id, shared.id);
+});
+
+test('a same-size edit is reindexed even when the file system reports no change', t => {
+  const { notes, root } = fixture(t);
+  const saved = notes.save({ ...input, body: 'alpha alpha' }, session);
+  const target = join(root, 'notes', saved.id + '.md');
+  // A coarse-timestamp file system reports the same mtime for two writes inside one tick,
+  // so the index cannot see the edit through (mtime, size) alone.
+  const stale = statSync(target).mtimeMs, real = fs.statSync, patched = fs as unknown as { statSync: typeof fs.statSync };
+  patched.statSync = ((path: fs.PathLike, options?: fs.StatOptions) => {
+    const stats = (options === undefined ? real(path) : real(path, options)) as fs.Stats;
+    if (String(path) === target) stats.mtimeMs = stale;
+    return stats;
+  }) as typeof fs.statSync;
+  syncBuiltinESMExports();
+  t.after(() => { patched.statSync = real; syncBuiltinESMExports(); });
+  notes.editSource(saved.id, notes.editSource(saved.id).replace('alpha alpha', 'bravo bravo'));
+  assert.equal(notes.search({ query: 'bravo' })[0].id, saved.id);
+  assert.deepEqual(notes.search({ query: 'alpha' }), []);
+});
+
+test('a long anchor shrinks the body slice instead of overflowing the text cap', t => {
+  const { notes } = fixture(t);
+  const files = Array.from({ length: 8 }, (_, i) => join('a'.repeat(50), 'b'.repeat(50), 'file-' + i + '.ts'));
+  const body = 'z'.repeat(12000), saved = notes.save({ ...input, files, body }, session);
+  const slice = notes.read({ id: saved.id });
+  assert.ok(JSON.stringify(slice).length <= TEXT_CAP);
+  assert.equal(slice.truncated, true);
+  assert.equal(slice.totalLength, body.length);
+  assert.ok(slice.body.length > 0 && slice.body.length <= 8000);
+  assert.equal(slice.anchor.fileStamps.length, 8);
+  const rest = notes.read({ id: saved.id, offset: slice.body.length });
+  assert.equal(slice.body + rest.body, body);
+  assert.equal(rest.truncated, false);
+  // A note whose anchor alone fills the budget still answers with a schema-valid detail, so
+  // `record_save` cannot fail after its Markdown file is already on disk.
+  const heavy = notes.save({ ...input, files: Array.from({ length: 32 }, (_, i) => join('a'.repeat(60), 'b'.repeat(60), 'f' + i + '.ts')) }, session);
+  const detail = notes.read({ id: heavy.id });
+  assert.equal(detail.truncated, true);
+  assert.equal(typeof detail.body, 'string');
+  assert.equal(detail.anchor.fileStamps.length, 32);
+  assert.equal(detail.totalLength, input.body.length);
 });

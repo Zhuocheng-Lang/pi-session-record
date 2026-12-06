@@ -8,20 +8,34 @@ import { DatabaseSync } from 'node:sqlite';
 
 export type Identity = {cwd:string; realm:string; projectRoot:string; root:string; global:string};
 export const agentDir = () => process.env.PI_CODING_AGENT_DIR || join(homedir(), '.pi', 'agent');
+/** Characters the host caps a tool's model-visible text at. */
+export const TEXT_CAP = 12000;
 const contains = (parent:string, child:string) => { const r = relative(parent, child); return r !== '..' && !r.startsWith('..'+sep) && !isAbsolute(r); };
+const configError = (config:string, reason:string) => Error('Invalid session-record config at ' + config + ': ' + reason);
+/** Read the realm map. A malformed file names itself instead of surfacing a bare JSON or type error. */
+function realms(config:string): Record<string,string|string[]> {
+  if (!existsSync(config)) return {};
+  let parsed: unknown;
+  try { parsed = JSON.parse(readFileSync(config,'utf8')); }
+  catch(error) { throw configError(config, error instanceof Error ? error.message : String(error)); }
+  const value = (parsed as {realms?:unknown} | null)?.realms;
+  if (value === undefined) return {};
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw configError(config, '"realms" must map a realm name to a path or an array of paths');
+  return value as Record<string,string|string[]>;
+}
 export function resolveIdentity(input:string, base = join(agentDir(), 'session-record')):Identity {
   base = resolve(base);
   const cwd = realpathSync(input), config = join(base, 'config.json');
-  const realms: Record<string,string|string[]> = existsSync(config) ? JSON.parse(readFileSync(config,'utf8')).realms : {};
+  const configured = realms(config);
   let realm = 'default', boundary = '';
-  for (const [name, paths] of Object.entries(realms)) {
-    if (!/^[a-zA-Z0-9_-]+$/.test(name)) throw Error('Invalid realm name');
+  for (const [name, paths] of Object.entries(configured)) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(name)) throw configError(config, 'invalid realm name: ' + name);
     for (const path of [paths].flat()) {
-      if (!isAbsolute(path)) throw Error('Realm paths must be absolute');
+      if (typeof path !== 'string' || !isAbsolute(path)) throw configError(config, 'realm path must be absolute: ' + name);
       if (!existsSync(path)) continue;
       const prefix = realpathSync(path);
       if (contains(prefix,cwd) && prefix.length >= boundary.length) {
-        if (prefix === boundary && name !== realm) throw Error('Conflicting realm prefixes');
+        if (prefix === boundary && name !== realm) throw configError(config, 'conflicting realm prefixes: ' + name);
         realm = name; boundary = prefix;
       }
     }
@@ -61,7 +75,8 @@ export function openIndex(dir:string,readonly=false):DatabaseSync {
     chmodSync(path,0o600);
   }
   const db = new DatabaseSync(path,{readOnly:readonly});
-  try { db.exec('PRAGMA busy_timeout=5000;'); if (!readonly) db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;'); return db; }
+  // No table declares a foreign key, so only the busy timeout and the WAL are set.
+  try { db.exec('PRAGMA busy_timeout=5000;'); if (!readonly) db.exec('PRAGMA journal_mode=WAL;'); return db; }
   catch (error) { db.close(); throw error; }
 }
 export function tokenize(s:string) {
@@ -79,6 +94,13 @@ export function tokenize(s:string) {
 }
 type Terms = ReturnType<typeof tokenize>;
 const distinct = (value:string) => new Set(value.split(' ').filter(Boolean));
+
+/** Keep the longest prefix of `items` whose rendering stays inside a model text budget. */
+export function fit<T>(items: readonly T[], render: (items: readonly T[]) => unknown, budget = TEXT_CAP - 400): T[] {
+  let kept = items.length;
+  while (kept > 1 && JSON.stringify(render(items.slice(0, kept))).length > budget) kept--;
+  return items.slice(0, kept) as T[];
+}
 function tableName(table:string) {
   if (!/^\w+$/.test(table)) throw Error('Invalid FTS table');
   return table;

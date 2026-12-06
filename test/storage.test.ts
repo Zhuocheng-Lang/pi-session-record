@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { resolveIdentity, openIndex, tokenize, candidates, migrateTermCounts, changeTermCounts } from '../src/core/storage.ts';
+import { TEXT_CAP, changeTermCounts, candidates, fit, migrateTermCounts, openIndex, resolveIdentity, tokenize } from '../src/core/storage.ts';
 
 function temp(t: TestContext) {
   const tmp = mkdtempSync(join(tmpdir(),'session-record-'));
@@ -56,4 +56,29 @@ test('WAL and private storage; distinct counts bound the FTS recall and rerank',
     assert.throws(()=>read.exec('DELETE FROM f'));
     assert.deepEqual([...candidates(read,'f','缓存',1)!.keys()],[2]);
   } finally {read.close();}
+});
+
+test('a malformed config names its file instead of leaking a JSON or type error',t=>{
+  const tmp=temp(t), project=join(tmp,'work'), config=join(tmp,'config.json');
+  mkdirSync(project,{recursive:true});
+  writeFileSync(config,'{oops');
+  assert.throws(()=>resolveIdentity(project,tmp),/Invalid session-record config at .*config\.json: .*JSON/);
+  writeFileSync(config,'{}');
+  assert.equal(resolveIdentity(project,tmp).realm,'default');
+  writeFileSync(config,JSON.stringify({realms:['school']}));
+  assert.throws(()=>resolveIdentity(project,tmp),/"realms" must map/);
+  writeFileSync(config,JSON.stringify({realms:{school:42}}));
+  assert.throws(()=>resolveIdentity(project,tmp),/realm path must be absolute: school/);
+  writeFileSync(config,JSON.stringify({realms:{'not a realm':tmp}}));
+  assert.throws(()=>resolveIdentity(project,tmp),/invalid realm name: not a realm/);
+});
+
+test('fit keeps a prefix inside the budget and never returns an empty list',()=>{
+  const items=Array.from({length:10},(_,i)=>({i,pad:'x'.repeat(40)}));
+  const kept=fit(items,list=>list,300);
+  assert.ok(kept.length>0&&kept.length<items.length);
+  assert.ok(JSON.stringify(kept).length<=300);
+  assert.deepEqual(kept,items.slice(0,kept.length));
+  assert.deepEqual(fit([{pad:'x'.repeat(300)}],list=>list,10).length,1);
+  assert.equal(fit(items,list=>list,TEXT_CAP).length,items.length);
 });
