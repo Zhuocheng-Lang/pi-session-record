@@ -7,7 +7,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate as yieldLoop } from 'node:timers/promises';
-import { openIndex, resolveIdentity } from '../src/core/storage.ts';
+import { TEXT_CAP, openIndex, resolveIdentity } from '../src/core/storage.ts';
 import { Traces } from '../src/core/traces.ts';
 
 function fixture(t: TestContext) {
@@ -225,4 +225,54 @@ test('historical batching yields, aborts, resumes, and tolerates concurrent impo
   assert.deepEqual(traces.stats(),{sessions:1,traces:320});
   assert.equal(traces.read({sessionId:'batch'}).entryId,'319');
   assert.equal(await traces.importHistory(history),0);
+});
+
+test('a window with heavy per-entry evidence stays inside the model text cap', t => {
+  const { a,traces } = fixture(t);
+  const goal='Repair the incremental tailer so a rotated session file keeps its committed cursor';
+  const paths=Array.from({length:16},(_,i)=>join(a,'packages/session-record/src/core/deferred/layer','module-'+i+'.ts'));
+  const entries=Array.from({length:12},(_,i)=>({type:'message',id:'d'+i,parentId:i?'d'+(i-1):null,timestamp:Date.now(),
+    message:{role:'assistant',content:[{type:'text',text:'Worked on item '+i+'. '+'x'.repeat(200)},
+      {type:'toolCall',name:'codemode',arguments:{code:'// goal: '+goal}},
+      ...paths.map(path=>({type:'toolCall',name:'edit',arguments:{path}}))]}}));
+  const header={type:'session',id:'dense',cwd:a};
+  traces.sync({getSessionFile:()=>join(a,'dense.jsonl'),getSessionId:()=>'dense',getHeader:()=>header,
+    getEntries:()=>entries,getLeafId:()=>'d11'});
+  const window=traces.read({sessionId:'dense',entryId:'d6',before:15,after:15,limit:30});
+  assert.ok(JSON.stringify(window).length<=TEXT_CAP);
+  assert.equal(window.entries[0].focused,true);
+  assert.ok(window.omittedEntries>0);
+  assert.equal(window.entries.length+window.omittedEntries,12);
+  // The focused entry keeps its evidence; context entries carry counts only.
+  assert.equal(window.entries[0].goals.length,1);
+  assert.equal(window.entries[0].touches.length,16);
+  assert.ok(window.entries.slice(1).every(entry=>entry.goals.length===0&&entry.touches.length===0));
+  assert.equal(window.entries[1].goalCount,1);
+  assert.equal(window.entries[1].touchCount,16);
+  // A search handle stays compact for the same reason.
+  const [handle]=traces.search({query:'Worked'});
+  assert.ok(handle.goals.length<=1);
+  assert.ok(handle.hits.every(hit=>hit.touches.length<=3&&hit.goalCount===1&&hit.touchCount===16));
+});
+
+test('a focused entry with maximal evidence is trimmed, and its counts stay truthful', t => {
+  const { a,traces } = fixture(t);
+  const goals=Array.from({length:8},(_,i)=>'// goal: goal '+i+' '+'g'.repeat(240)).join('\n');
+  const paths=Array.from({length:16},(_,i)=>join(a,'d'.repeat(400),'file-'+i+'.ts'));
+  const entry={type:'message',id:'big',parentId:null,timestamp:Date.now(),
+    message:{role:'assistant',content:[{type:'text',text:'t'.repeat(9000)},
+      {type:'toolCall',name:'codemode',arguments:{code:goals}},
+      ...paths.map(path=>({type:'toolCall',name:'edit',arguments:{path}}))]}};
+  traces.sync({getSessionFile:()=>join(a,'big.jsonl'),getSessionId:()=>'big',getHeader:()=>({type:'session',id:'big',cwd:a}),
+    getEntries:()=>[entry],getLeafId:()=>'big'});
+  const detail=traces.read({sessionId:'big',entryId:'big'});
+  const [focused]=detail.entries;
+  assert.ok(JSON.stringify(detail).length<=TEXT_CAP);
+  assert.equal(focused.goals.length+focused.touches.length<24,true);
+  assert.ok(focused.touches.length<16);
+  // The totals stay visible after the lists are trimmed.
+  assert.equal(focused.goalCount,8);
+  assert.equal(focused.touchCount,16);
+  assert.equal(focused.text.length,4096);
+  assert.equal(focused.textNextOffset,4096);
 });

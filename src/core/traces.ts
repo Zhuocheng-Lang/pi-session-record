@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { setImmediate as yieldLoop } from 'node:timers/promises';
 import type { DatabaseSync } from 'node:sqlite';
-import { candidates, changeTermCounts, migrateTermCounts, normalizePath, openIndex, resolveIdentity, tokenize, type Identity } from './storage.ts';
+import { TEXT_CAP, candidates, changeTermCounts, fit, migrateTermCounts, normalizePath, openIndex, resolveIdentity, tokenize, type Identity } from './storage.ts';
 
 type Scope = 'project' | 'workspace' | 'global';
 type Params = { query?: string; scope?: Scope; touchedPath?: string; since?: string | number;
@@ -22,7 +22,10 @@ type Trace = { role: string; text: string; goals: string[]; touches: Touch[]; in
 type Entry = { id: string; parentId: string | null; timestamp: number; target: string | null; omit: number | null;
   body?: string; touches?: Touch[]; tokens?: ReturnType<typeof tokenize> };
 type Cursor = { inode: string; offset: number; mtime: number; scan_size: number; stamp: string; header: string };
-const CHUNK = 64 * 1024, BATCH = 128, K = 512, PREVIEW = 240;
+const CHUNK = 64 * 1024, BATCH = 128, K = 512, PREVIEW = 240, PAGE = 4096;
+// A focused entry returns text, nested calls, tool calls, goals and touches at once. The paged
+// channels have a fixed ceiling; the evidence lists are trimmed to keep the entry inside this.
+const ENTRY_CAP = 10000;
 const schema = `
 CREATE TABLE IF NOT EXISTS trace_session (
   session_id TEXT PRIMARY KEY, project_root TEXT NOT NULL, cwd TEXT NOT NULL,
@@ -209,15 +212,26 @@ function describe(row: Record<string, unknown>) {
   };
   return { base, text, nestedCalls, toolCalls, snippet: (goals[0] || text).slice(0,240) };
 }
+// A handle stays compact so a page of them fits the model text cap. One goal and three touched
+// paths are enough to recognise an entry, and reading it by `entryId` returns the full evidence.
 function searchHandle(row: Record<string, unknown>) {
   const { base, snippet } = describe(row);
-  return { ...base, snippet };
+  return { ...base, goals: base.goals.slice(0,1), touches: base.touches.slice(0,3), snippet };
 }
 type EntryView = ReturnType<typeof describe>['base'] & {
   focused: boolean; text: string; textNextOffset: number | null;
   nestedCalls?: unknown; nestedCallsChunk?: string; nestedCallsNextOffset: number | null;
   toolCalls?: Record<string, unknown>[]; toolCallsChunk?: string; toolCallsNextOffset: number | null;
 };
+// Goals and touches are the only unbounded part of a focused entry: drop them from the tail until
+// the entry fits, and let `goalCount`/`touchCount` keep the total visible.
+function trimEvidence(entry: EntryView): EntryView {
+  while (JSON.stringify(entry).length > ENTRY_CAP && (entry.touches.length || entry.goals.length)) {
+    if (entry.touches.length) entry.touches.pop();
+    else entry.goals.pop();
+  }
+  return entry;
+}
 function readEntry(row: Record<string, unknown>, offset: number, nestedOffset: number, toolOffset: number, focused: boolean): EntryView {
   const { base, text, nestedCalls, toolCalls } = describe(row);
   const nested = nestedCalls === undefined ? '' : JSON.stringify(nestedCalls);
@@ -226,18 +240,19 @@ function readEntry(row: Record<string, unknown>, offset: number, nestedOffset: n
   // Reading one by its entryId delivers its full text, nested calls, and tool evidence.
   if (!focused) {
     const head = page(text,0,PREVIEW);
-    return { ...base, focused, text: head.chunk, textNextOffset: head.nextOffset,
+    // Counts travel with a context entry; goals and touches are evidence and belong to the focused read.
+    return { ...base, goals: [], touches: [], focused, text: head.chunk, textNextOffset: head.nextOffset,
       nestedCallsNextOffset: nested ? 0 : null, toolCallsNextOffset: tools ? 0 : null };
   }
-  const preview = page(text,offset,4096);
-  const chunk = page(nested,nestedOffset,4096);
+  const preview = page(text,offset,PAGE);
+  const chunk = page(nested,nestedOffset,PAGE);
   const whole = nestedOffset === 0 && chunk.nextOffset === null;
-  const evidence = page(tools,toolOffset,4096);
+  const evidence = page(tools,toolOffset,PAGE);
   const wholeCalls=toolOffset===0 && evidence.nextOffset===null;
-  return { ...base, focused, text: preview.chunk, textNextOffset: preview.nextOffset,
+  return trimEvidence({ ...base, focused, text: preview.chunk, textNextOffset: preview.nextOffset,
     nestedCalls: whole ? nestedCalls : undefined, nestedCallsChunk: whole ? undefined : chunk.chunk,
     nestedCallsNextOffset: chunk.nextOffset, toolCalls:wholeCalls?toolCalls:undefined,
-    toolCallsChunk:wholeCalls?undefined:evidence.chunk,toolCallsNextOffset:evidence.nextOffset };
+    toolCallsChunk:wholeCalls?undefined:evidence.chunk,toolCallsNextOffset:evidence.nextOffset });
 }
 
 export class Traces {
@@ -319,7 +334,7 @@ export class Traces {
 
   read(params: Params) {
     const missing = { sessionId: params.sessionId, entryId: params.entryId, found: false,
-      parentSession: null as string | null, entries: [] as ReturnType<typeof readEntry>[] };
+      parentSession: null as string | null, omittedEntries: 0, entries: [] as ReturnType<typeof readEntry>[] };
     if (!eligible(params.scope) || !params.sessionId) return missing;
     const id = params.sessionId;
     return this.inspect(missing, db => {
@@ -353,11 +368,15 @@ export class Traces {
       // The focused entry leads the window so a truncated payload never hides what was asked for;
       // the remaining entries stay in nearest-first order on both sides of it.
       const context = [...previous,...next].slice(0,Math.max(0,limit-middle.length));
+      const entries = [...middle,...context].map(row =>
+        readEntry({ ...row, project_root: session.project_root, parent_session: session.parent_session },
+          count(params.offset,0,Number.MAX_SAFE_INTEGER), count(params.nestedOffset,0,Number.MAX_SAFE_INTEGER),
+          count(params.toolOffset,0,Number.MAX_SAFE_INTEGER), row.entry_id === focus.entry_id));
+      // The window is bounded by text, not only by entry count: the focused entry leads the window,
+      // so the prefix is kept and `omittedEntries` reports what the cap pushed out.
+      const kept = fit(entries, list => list, TEXT_CAP - 1200);
       return { sessionId: id, entryId: String(focus.entry_id), found: true, parentSession: str(session.parent_session) ?? null,
-        entries: [...middle,...context].map(row =>
-          readEntry({ ...row, project_root: session.project_root, parent_session: session.parent_session },
-            count(params.offset,0,Number.MAX_SAFE_INTEGER), count(params.nestedOffset,0,Number.MAX_SAFE_INTEGER),
-            count(params.toolOffset,0,Number.MAX_SAFE_INTEGER), row.entry_id === focus.entry_id)) };
+        omittedEntries: entries.length - kept.length, entries: kept };
     });
   }
 
