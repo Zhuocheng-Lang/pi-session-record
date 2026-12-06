@@ -67,18 +67,23 @@ jobs:
             -H 'Content-Type: application/json' --data '{}' \
             "https://registry.npmjs.org$api")
           echo "token exchange answered HTTP $code"
-          if [ "$code" != '200' ]; then
-            echo 'No trusted publisher names this repository and workflow.'
-            cat "$body"
-            exit 1
-          fi
-          jq -e '.token | length > 0' "$body" >/dev/null || {
-            echo 'HTTP 200 without a token in the body.'
-            cat "$body"
-            exit 1
-          }
-          length=$(jq -r '.token | length' "$body")
-          echo "Trusted Publisher link works; npm minted ${length} chars."
+          case "$code" in
+            2*)
+              # The registry answers 201 Created with the token in the body.
+              jq -e '.token | length > 0' "$body" >/dev/null || {
+                echo 'A 2xx answer without a token in the body.'
+                cat "$body"
+                exit 1
+              }
+              length=$(jq -r '.token | length' "$body")
+              echo "Trusted Publisher link works; minted ${length} chars."
+              ;;
+            *)
+              echo 'No trusted publisher names this repository and workflow.'
+              cat "$body"
+              exit 1
+              ;;
+          esac
 
       - name: Install
         if: inputs.verify != true

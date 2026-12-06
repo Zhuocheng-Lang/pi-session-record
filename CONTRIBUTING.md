@@ -53,7 +53,9 @@ The suite never calls a model and needs no credentials. It works on temporary di
 2. Bump `version` in `package.json`.
 3. Commit, then push a tag: `git tag v0.1.0 && git push origin v0.1.0`.
 
-The `Publish` workflow refuses a tag that disagrees with `package.json`, skips a version the registry already holds, and runs `npm run verify` as `prepublishOnly` before uploading. It authenticates through npm Trusted Publishing when that is configured, and through the `NPM_TOKEN` secret otherwise. Trusted Publishing cannot be configured for a name that has never been published, so the first release uses one of the two routes below.
+The `Publish` workflow refuses a tag that disagrees with `package.json`, skips a version the registry already holds, and runs `npm run verify` as `prepublishOnly` before uploading.
+
+After configuring the trusted publisher, check the link before a release depends on it. `gh workflow run publish.yml -f verify=true` mints the workflow's OIDC token, asks npm to exchange it for a package token, and publishes nothing. A 2xx answer with a token means the trusted publisher names this repository and workflow file; anything else prints the registry body and fails the job. It authenticates through npm Trusted Publishing when that is configured, and through the `NPM_TOKEN` secret otherwise. Trusted Publishing cannot be configured for a name that has never been published, so the first release uses one of the two routes below.
 
 ### Staged release, with 2FA deferred
 
