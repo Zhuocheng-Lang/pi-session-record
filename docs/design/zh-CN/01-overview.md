@@ -2,7 +2,7 @@
 kind: normative
 applies_to: 0.1.0
 tracks:
-  - src/core/types.ts
+  - src/core/storage.ts
   - src/extension.ts
 ---
 
@@ -101,7 +101,7 @@ tracks:
 
 ### C2. 零常态提示词税与有界三通道返回
 
-扩展绝不修改 `~/.pi/agent/SYSTEM.md` 或每轮系统提示词前缀。`session_start` 仅通过 `ctx.ui.setStatus()` 向人类展示当前项目待接手的 `handoff` 数量。所有工具均声明 `outputSchema`，同时返回面向模型的有界 `content`、面向 `codemode` 的强类型 `structuredContent` 以及面向 TUI 的 `details`。
+扩展绝不修改 `~/.pi/agent/SYSTEM.md` 或每轮系统提示词前缀。`session_start` 仅通过 `ctx.ui.setStatus()` 向人类展示当前项目待接手的 `handoff` 数量。所有工具均声明 `outputSchema`，同时返回面向模型的有界 `content`、面向 `codemode` 的强类型 `structuredContent` 以及面向 TUI 的 `details`。模型可见文本上限为 12 000 字符，因此 `note` 正文切片默认 8 000 字符，`trace` 窗口以 `focused entry` 开头，其余条目只返回 240 字符预览。
 
 ### C3. `codemode` 与会话树一等公民提取
 
@@ -144,7 +144,7 @@ Agent 可在契约范围内自主执行结单、取代、归档、重开与提�
 | 接口表面 | 职责 |
 |---|---|
 | `record_search` | 按 `query`、`noteKind`、`status`、`scope`、`touchedPath` 与 `since` 对 `note` 及按会话聚合的 `trace` 句柄做排序检索与过滤列举。 |
-| `record_read` | 有界展开单条 `rec_<8hex>` `note`（含实时 `freshness` 与取代链）或展开指定 `sessionId` 在 `entryId` 前后的分支窗口。 |
+| `record_read` | 有界展开单条 `rec_<8hex>` `note`（含实时 `freshness` 与取代链）或展开指定 `sessionId` 在 `entryId` 前后的分支窗口。窗口以目标条目开头，返回分页正文与工具证据；其余条目只带 240 字符预览，需以其作为 `entryId` 重新读取才能展开。 |
 | `record_save` | 显式创建 `decision`、`gotcha`、`reference` 或 `handoff` `note`，自动采集 `anchor`，支持 `supersedes` 原子取代与 `request key` 幂等键。 |
 | `record_update` | 对已有记录执行状态或作用域转换：`action: "resolve"`、`action: "archive"`、`action: "reopen"`、`action: "promote"` 以及受人类门禁保护的 `action: "purge"`。 |
 | `/record` | 人类交互式检索面板、一键拾取 `handoff` 入编辑器、直接编辑 `note`、增量同步历史 JSONL 与查看 `realm` 统计。 |

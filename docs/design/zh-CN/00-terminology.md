@@ -2,7 +2,7 @@
 kind: normative
 applies_to: 0.1.0
 tracks:
-  - src/core/types.ts
+  - src/core/storage.ts
   - src/extension.ts
 ---
 
@@ -269,6 +269,14 @@ tracks:
 静默提示词注入会在每轮篡改 `~/.pi/agent/SYSTEM.md` 或塞入隐藏前缀，不仅在无需历史的轮次白白消耗上下文预算，还会频繁击穿模型服务商的前缀缓存（`C2`）。
 
 `01-overview.md` §2 与 §7（`C2`）依赖本术语。
+
+### `focused entry`（聚焦条目）
+
+`focused entry` 是 `record_read({ sessionId, entryId })` 指定的那条 `trace` 条目。它排在返回窗口的首位，携带分页的 `text`、`nestedCalls` 与 `toolCalls` 证据。
+
+窗口内的其余条目只是上下文：各自返回 240 字符的 `text` 预览并标记 `focused: false`；当后续 `record_read` 以其作为 `entryId` 读取时，它才成为 `focused entry`。
+
+`01-overview.md` §7（`C2`、`C3`）与 §8 依赖本术语。
 
 ---
 

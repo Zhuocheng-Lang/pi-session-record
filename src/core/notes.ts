@@ -372,7 +372,8 @@ export class Notes {
       const related = readFile(dir, id);
       return related && this.visible(related, dir);
     };
-    const offset = nonnegative(params.offset, 0), length = Math.min(nonnegative(params.length ?? params.limit, 12000), 12000);
+    // 8000 keeps a default read inside the 12000-character model text cap once metadata is added.
+    const offset = nonnegative(params.offset, 0), length = Math.min(nonnegative(params.length ?? params.limit, 8000), 8000);
     const meta = { ...metadata(note), supersedes: note.supersedes.filter(visibleLink) };
     return { ...this.view(meta, links.filter(visibleLink), links.length > 0), body: note.body.slice(offset, offset + length),
       offset, totalLength: note.body.length, truncated: offset + length < note.body.length };

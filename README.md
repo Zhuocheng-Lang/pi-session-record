@@ -26,7 +26,7 @@ pi install "$PWD"
 ## 使用
 
 - `record_search` 默认检索活跃笔记和本项目轨迹。指定 `scope: "workspace"` 可检索同一分区中的其他项目轨迹。
-- `record_read` 可按笔记 ID 展开正文，或按会话 ID 和条目 ID 读取有限窗口。读取长轨迹时，用返回的 `textNextOffset`、`nestedCallsNextOffset` 或 `toolCallsNextOffset` 继续读取同一条目。
+- `record_read` 可按笔记 ID 展开正文（单次默认 8 000 字符，用 `offset` 续读），或按会话 ID 和条目 ID 读取有限窗口。窗口以目标条目开头，返回分页的正文与工具证据；其余条目只给 240 字符预览，需用其 `entryId` 重新读取才能展开。继续读取目标条目时，用返回的 `textNextOffset`、`nestedCallsNextOffset` 或 `toolCallsNextOffset`。
 - `record_save` 显式保存结论、踩坑记录、配方或交接事项。传入 `files` 可锚定源码，传入 `request` 可安全重试。
 - `record_update` 可结单、归档、重开、扩大可见范围或清除记录。清除须经交互确认。
 - `/record` 打开交互菜单。可用子命令为 `search`、`pickup`、`save`、`edit`、`sync`、`stats` 和 `rebuild`。

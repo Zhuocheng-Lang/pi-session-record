@@ -62,9 +62,12 @@ test('live sync records branch-scoped projections and tool evidence once', t => 
   assert.deepEqual(traces.search({query:'failed',scope:'global'}),[]);
   const window = traces.read({sessionId:'live',entryId:'a',before:1,after:3});
   assert.equal(window.parentSession,'/host/previous.jsonl');
-  assert.deepEqual(window.entries.map(x=>x.entryId),['u','a','t','c','s']);
+  assert.deepEqual(window.entries.map(x=>x.entryId),['a','u','t','c','s']);
+  assert.deepEqual(window.entries.map(x=>x.focused),[true,false,false,false,false]);
   assert.equal(window.entries[2].isError,true);
-  assert.deepEqual(window.entries[2].nestedCalls,tool.message.nestedCalls);
+  assert.equal(window.entries[2].nestedCalls,undefined);
+  assert.equal(window.entries[2].nestedCallsNextOffset,0);
+  assert.deepEqual(traces.read({sessionId:'live',entryId:'t'}).entries[0].nestedCalls,tool.message.nestedCalls);
   assert.equal(window.entries[3].firstKeptEntryId,'a');
   assert.equal(window.entries[4].fromId,'b');
   entries.push(edit('hide','s','t',null)); leaf = 'hide';
@@ -108,10 +111,18 @@ test('live headers determine realm ownership and large evidence can be paged', t
   assert.deepEqual(traces.search({}),[]);
   const scope = 'workspace' as const;
   const first = traces.read({sessionId:'live',entryId:'b',scope,before:1,after:2});
+  assert.deepEqual(first.entries.map(e=>e.entryId),['b','a','c','d']);
   assert.ok(first.entries.every(e=>e.incompleteNested));
-  assert.deepEqual(first.entries[0].toolCalls,[{type:'toolCall',name:'bash',arguments:{command:'echo ok'}}]);
+  const context=first.entries[1];
+  assert.equal(context.focused,false);
+  assert.equal(context.toolCalls,undefined);
+  assert.equal(context.toolCallsNextOffset,0);
+  assert.equal(context.text,'');
+  assert.equal(context.textNextOffset,null);
+  assert.deepEqual(traces.read({sessionId:'live',entryId:'a',scope,before:0,after:0}).entries[0].toolCalls,
+    [{type:'toolCall',name:'bash',arguments:{command:'echo ok'}}]);
   assert.equal(traces.search({query:'echo ok',scope})[0].entryId,'a');
-  const p = first.entries[1];
+  const p = first.entries[0];
   assert.equal(p.textNextOffset,4096);
   assert.equal(p.nestedCallsNextOffset,4096);
   assert.equal(p.nestedCalls,undefined);
@@ -121,6 +132,22 @@ test('live headers determine realm ownership and large evidence can be paged', t
   assert.deepEqual(JSON.parse(p.nestedCallsChunk!+second.nestedCallsChunk!),nestedCalls);
   assert.equal(second.textNextOffset,null);
   assert.equal(second.nestedCallsNextOffset,null);
+});
+
+test('a window leads with the focused entry and keeps context inside the model text cap', t => {
+  const { a,traces } = fixture(t);
+  const body='y'.repeat(4000);
+  const entries=Array.from({length:9},(_,i)=>msg('e'+i,i?'e'+(i-1):null,i%2?'assistant':'user',body));
+  const header={type:'session',id:'window',cwd:a};
+  traces.sync({getSessionFile:()=>join(a,'window.jsonl'),getSessionId:()=>'window',getHeader:()=>header,
+    getEntries:()=>entries,getLeafId:()=>'e8'});
+  const window=traces.read({sessionId:'window',entryId:'e4'});
+  assert.deepEqual(window.entries.map(e=>e.entryId),['e4','e3','e2','e1','e5','e6','e7']);
+  assert.equal(window.entries[0].focused,true);
+  assert.equal(window.entries[0].text,body);
+  assert.ok(window.entries.slice(1).every(e=>!e.focused && e.text!.length===240 && e.textNextOffset===240));
+  assert.ok(JSON.stringify(window).length < 12000);
+  assert.equal(traces.read({sessionId:'window',entryId:'e0',offset:240,before:0,after:0}).entries[0].text,body.slice(240));
 });
 
 test('history tails committed bytes, resolves identity, and isolates projects and realms', async t => {

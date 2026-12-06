@@ -48,7 +48,7 @@ const traceFields={kind:Type.Literal('trace'),sessionId:Type.String(),entryId:Ty
 const tracePreview={...traceFields,snippet:Type.String()};
 const traceHandle=Type.Object({...tracePreview,hits:Type.Array(Type.Object(tracePreview))});
 const traceDetail=Type.Object({sessionId:Type.String(),entryId:Type.Optional(Type.String()),found:Type.Boolean(),
-  parentSession:nullable(Type.String()),entries:Type.Array(Type.Object({...traceFields,text:Type.String(),
+  parentSession:nullable(Type.String()),entries:Type.Array(Type.Object({...traceFields,focused:Type.Boolean(),text:Type.String(),
     textNextOffset:nullable(Type.Integer()),nestedCalls:Type.Optional(Type.Unknown()),nestedCallsChunk:Type.Optional(Type.String()),nestedCallsNextOffset:nullable(Type.Integer()),
     toolCalls:Type.Optional(Type.Array(Type.Record(Type.String(),Type.Unknown()))),toolCallsChunk:Type.Optional(Type.String()),toolCallsNextOffset:nullable(Type.Integer())}))});
 const results=Type.Object({notes:Type.Array(noteHandle),traces:Type.Array(traceHandle)});
@@ -128,7 +128,7 @@ export default function(pi:ExtensionAPI) {
     const {notes,traces}=store(ctx);
     return {notes:notes.search(p),traces:p.noteKind || p.scope==='global' ? [] : traces.search(p)};
   });
-  tool('record_read','Read a bounded note slice or a session branch window. Use offset, nestedOffset, and toolOffset with the next offsets to page a focused entry.',Type.Union([noteRead,traceRead]),Type.Union([noteDetail,traceDetail]),(p,ctx)=>{
+  tool('record_read','Read a bounded note slice or a session branch window. The focused entry comes first with paged text and tool evidence; other window entries carry a 240-character preview, so read one by its entryId to page it. Use offset, nestedOffset, and toolOffset with the returned next offsets.',Type.Union([noteRead,traceRead]),Type.Union([noteDetail,traceDetail]),(p,ctx)=>{
     const {notes,traces}=store(ctx);
     return 'id' in p ? notes.read(p) : traces.read(p);
   });

@@ -19,7 +19,7 @@ type Trace = { role: string; text: string; goals: string[]; touches: Touch[]; in
 type Entry = { id: string; parentId: string | null; timestamp: number; target: string | null; omit: number | null;
   body?: string; touches?: Touch[]; tokens?: ReturnType<typeof tokenize> };
 type Cursor = { inode: string; offset: number; mtime: number; scan_size: number; stamp: string; header: string };
-const CHUNK = 64 * 1024, BATCH = 128, K = 512;
+const CHUNK = 64 * 1024, BATCH = 128, K = 512, PREVIEW = 240;
 const schema = `
 CREATE TABLE IF NOT EXISTS trace_session (
   session_id TEXT PRIMARY KEY, project_root TEXT NOT NULL, cwd TEXT NOT NULL,
@@ -210,18 +210,31 @@ function searchHandle(row: Record<string, unknown>) {
   const { base, snippet } = describe(row);
   return { ...base, snippet };
 }
-function readEntry(row: Record<string, unknown>, offset: number, nestedOffset: number, toolOffset: number) {
+type EntryView = ReturnType<typeof describe>['base'] & {
+  focused: boolean; text: string; textNextOffset: number | null;
+  nestedCalls?: unknown; nestedCallsChunk?: string; nestedCallsNextOffset: number | null;
+  toolCalls?: Record<string, unknown>[]; toolCallsChunk?: string; toolCallsNextOffset: number | null;
+};
+function readEntry(row: Record<string, unknown>, offset: number, nestedOffset: number, toolOffset: number, focused: boolean): EntryView {
   const { base, text, nestedCalls, toolCalls } = describe(row);
-  const preview = page(text,offset,4096);
   const nested = nestedCalls === undefined ? '' : JSON.stringify(nestedCalls);
+  const tools = toolCalls === undefined ? '' : JSON.stringify(toolCalls);
+  // Context entries carry a preview only, so a window stays inside the host's text cap.
+  // Reading one by its entryId delivers its full text, nested calls, and tool evidence.
+  if (!focused) {
+    const head = page(text,0,PREVIEW);
+    return { ...base, focused, text: head.chunk, textNextOffset: head.nextOffset,
+      nestedCallsNextOffset: nested ? 0 : null, toolCallsNextOffset: tools ? 0 : null };
+  }
+  const preview = page(text,offset,4096);
   const chunk = page(nested,nestedOffset,4096);
   const whole = nestedOffset === 0 && chunk.nextOffset === null;
-  const calls=page(toolCalls===undefined?'':JSON.stringify(toolCalls),toolOffset,4096);
-  const wholeCalls=toolOffset===0 && calls.nextOffset===null;
-  return { ...base, text: preview.chunk, textNextOffset: preview.nextOffset,
+  const evidence = page(tools,toolOffset,4096);
+  const wholeCalls=toolOffset===0 && evidence.nextOffset===null;
+  return { ...base, focused, text: preview.chunk, textNextOffset: preview.nextOffset,
     nestedCalls: whole ? nestedCalls : undefined, nestedCallsChunk: whole ? undefined : chunk.chunk,
     nestedCallsNextOffset: chunk.nextOffset, toolCalls:wholeCalls?toolCalls:undefined,
-    toolCallsChunk:wholeCalls?undefined:calls.chunk,toolCallsNextOffset:calls.nextOffset };
+    toolCallsChunk:wholeCalls?undefined:evidence.chunk,toolCallsNextOffset:evidence.nextOffset };
 }
 
 export class Traces {
@@ -334,16 +347,14 @@ export class Traces {
         current = row;
       }
       const middle = focus.body !== null && !focus.hidden ? [focus] : [];
-      const preceding = previous.slice(0,Math.max(0,limit-middle.length));
-      const window = [...preceding.reverse(),...middle,...next].slice(0,limit);
+      // The focused entry leads the window so a truncated payload never hides what was asked for;
+      // the remaining entries stay in nearest-first order on both sides of it.
+      const context = [...previous,...next].slice(0,Math.max(0,limit-middle.length));
       return { sessionId: id, entryId: String(focus.entry_id), found: true, parentSession: str(session.parent_session) ?? null,
-        entries: window.map(row => {
-          const focused = row.entry_id === focus.entry_id;
-          return readEntry({ ...row, project_root: session.project_root, parent_session: session.parent_session },
-            focused ? count(params.offset,0,Number.MAX_SAFE_INTEGER) : 0,
-            focused ? count(params.nestedOffset,0,Number.MAX_SAFE_INTEGER) : 0,
-            focused ? count(params.toolOffset,0,Number.MAX_SAFE_INTEGER) : 0);
-        }) };
+        entries: [...middle,...context].map(row =>
+          readEntry({ ...row, project_root: session.project_root, parent_session: session.parent_session },
+            count(params.offset,0,Number.MAX_SAFE_INTEGER), count(params.nestedOffset,0,Number.MAX_SAFE_INTEGER),
+            count(params.toolOffset,0,Number.MAX_SAFE_INTEGER), row.entry_id === focus.entry_id)) };
     });
   }
 

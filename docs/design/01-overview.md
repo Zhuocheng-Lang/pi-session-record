@@ -2,7 +2,7 @@
 kind: normative
 applies_to: 0.1.0
 tracks:
-  - src/core/types.ts
+  - src/core/storage.ts
   - src/extension.ts
 ---
 
@@ -101,7 +101,7 @@ Every operation in `pi-session-record` satisfies these ten contracts:
 
 ### C2. Zero ambient prompt tax and bounded three-channel results
 
-The extension leaves `~/.pi/agent/SYSTEM.md` and per-turn prompt prefixes untouched. At `session_start`, pending `project` `handoff` counts appear only in `ctx.ui.setStatus()` for the human operator. Every tool declares `outputSchema` and returns bounded `content` for the LLM, typed `structuredContent` for `codemode`, and `details` for TUI rendering.
+The extension leaves `~/.pi/agent/SYSTEM.md` and per-turn prompt prefixes untouched. At `session_start`, pending `project` `handoff` counts appear only in `ctx.ui.setStatus()` for the human operator. Every tool declares `outputSchema` and returns bounded `content` for the LLM, typed `structuredContent` for `codemode`, and `details` for TUI rendering. Model-visible text is capped at 12 000 characters, so a `note` body slice defaults to 8 000 characters and a `trace` window leads with its `focused entry` while the surrounding entries return 240-character previews.
 
 ### C3. First-class `codemode` and session-tree extraction
 
@@ -144,7 +144,7 @@ Four model tools, one slash command, and one footer indicator cover the entire m
 | Surface | Role |
 |---|---|
 | `record_search` | Ranked discovery and filtering over `note` and session-grouped `trace` handles by `query`, `noteKind`, `status`, `scope`, `touchedPath`, and `since`. |
-| `record_read` | Bounded inspection of one `rec_<8hex>` `note` (with live `freshness` and supersession links) or one `sessionId` branch window around `entryId`. |
+| `record_read` | Bounded inspection of one `rec_<8hex>` `note` (with live `freshness` and supersession links) or one `sessionId` branch window around `entryId`. The window leads with the focused entry and its paged text and tool evidence; the surrounding entries carry 240-character previews and are expanded by reading them as the focused `entryId`. |
 | `record_save` | Explicit creation of a `decision`, `gotcha`, `reference`, or `handoff` `note` with automatic `anchor` capture, optional `supersedes`, and `request key` idempotency. |
 | `record_update` | State and scope transitions on existing records: `action: "resolve"`, `action: "archive"`, `action: "reopen"`, `action: "promote"`, and principal-gated `action: "purge"`. |
 | `/record` | Human interactive browser, `handoff` pickup into the editor, direct `note` editing, incremental JSONL sync, and `realm` statistics. |

@@ -41,6 +41,9 @@ export default function(pi:ExtensionAPI) {
         const result2=await call('record_read',{sessionId:hit.sessionId,entryId:hit.entryId});
         assert.equal(result2.structuredContent.data.found,true);
         assert.match(result2.structuredContent.data.entries[0].text,/cachePath/);
+        assert.equal(result2.structuredContent.data.entries[0].focused,true);
+        assert.ok(result2.content[0].text.length<=12000);
+        assert.match(result2.content[0].text,/cachePath/);
       }
       result=await call('record_save',{title:'上下文 cachePath',body:'The handoff body',noteKind:'handoff',request:'smoke'});
       assert.equal(result.structuredContent.ok,true);

@@ -47,6 +47,17 @@ test('search returns compact handles; read bounds the body and verifies bytes li
   assert.equal(notes.read({ id: note.id }).freshness, 'missing');
 });
 
+test('read defaults to an 8000-character slice that fits the tool text cap', t => {
+  const { notes } = fixture(t);
+  const long = notes.save({ ...input, body: 'z'.repeat(12000) }, session);
+  const slice = notes.read({ id: long.id });
+  assert.equal(slice.body.length, 8000);
+  assert.equal(slice.totalLength, 12000);
+  assert.equal(slice.truncated, true);
+  assert.ok(JSON.stringify(slice).length < 12000);
+  assert.equal(notes.read({ id: long.id, offset: 8000 }).body, 'z'.repeat(4000));
+});
+
 test('anchor records a Git revision and freshness depends on bytes, not mtime', t=>{
   const {notes,cwd}=fixture(t);
   const git=(...args:string[])=>execFileSync('git',args,{cwd,encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();

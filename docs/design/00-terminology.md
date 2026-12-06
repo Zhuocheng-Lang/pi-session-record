@@ -2,7 +2,7 @@
 kind: normative
 applies_to: 0.1.0
 tracks:
-  - src/core/types.ts
+  - src/core/storage.ts
   - src/extension.ts
 ---
 
@@ -269,6 +269,14 @@ A `note id` (`rec_<8hex>`) names the created `note`, whereas a `request key` nam
 Ambient prompt injection mutates `~/.pi/agent/SYSTEM.md` or prepends hidden context on every turn, taxing tokens and invalidating provider prompt caches even on turns that need no history (`C2`).
 
 `01-overview.md` §2 and §7 (`C2`) depend on this term.
+
+### `focused entry`
+
+A `focused entry` is the `trace` entry named by `record_read({ sessionId, entryId })`. It leads the returned window and carries the paged `text`, `nestedCalls`, and `toolCalls` evidence.
+
+The other entries in the window are context only: each returns a 240-character `text` preview with `focused: false`, and becomes a `focused entry` when a later `record_read` names it as `entryId`.
+
+`01-overview.md` §7 (`C2`, `C3`) and §8 depend on this term.
 
 ---
 
