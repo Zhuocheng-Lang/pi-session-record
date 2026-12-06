@@ -1,0 +1,7 @@
+# Normalize checkout line endings. The package writes Markdown notes and JSONL
+# tails with \n, and a CRLF checkout would change the bytes a test compares.
+* text=auto eol=lf
+
+# Machine-generated. Collapse it in review and keep it out of the language
+# statistics; regenerate it with `npm install` instead of editing it.
+package-lock.json -diff linguist-generated

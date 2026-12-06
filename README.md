@@ -1,10 +1,31 @@
+<p align="center">
+  <img alt="pi-session-record logo" src="docs/assets/logo.svg" width="128">
+</p>
+
 # pi-session-record
 
-pi-session-record 为 Pi 保存可检索的历史轨迹（trace）与显式笔记（note）。扩展不会向系统提示词注入历史，也不会调用模型生成笔记。
+Searchable session history and durable engineering notes for Pi. Every turn is projected into SQLite from the transcript Pi already writes, notes are plain Markdown you own, and both are partitioned by identity realm, so a `school` session never opens a `personal` store.
 
-## 安装
+[中文说明](README.zh-CN.md)
 
-请先在 `~/.pi/agent/session-record/config.json` 配置身份分区，再从本目录试载扩展。未匹配目录归入共同的 `default` 分区；不要在未配置的情况下混用多个身份。
+Status: 0.x, so the tool surface can change in a minor release · Node.js 22.19 or later · developed and tested on Linux.
+
+## Why not "agent memory"?
+
+The phrase bundles three decisions that do not belong together: **what is stored**, **who may see it**, and **how it reaches the model**. Fusing them produces the two failure modes this package exists to avoid — stale chat turns promoted to permanent instructions, and every turn paying prompt tax for history nobody asked for.
+
+`pi-session-record` keeps them separate:
+
+- **Evidence is not a claim.** A `trace` is extracted deterministically from persisted session entries: prompts, assistant text, `codemode` `// goal:` headers, `ToolResultMessage.nestedCalls`, touched file paths, compaction summaries and branch summaries. A `note` is written on purpose through `record_save`, has a closed `noteKind` (`decision`, `gotcha`, `reference`, `handoff`), and carries a lifecycle `status`. No background model summarizes one into the other.
+- **A realm is physical, a scope is logical.** `~/.pi/agent/session-record/config.json` maps absolute workspace roots to realms. Each realm owns its own `index.sqlite` and `notes/`, so isolation holds by file-descriptor absence, not by a WHERE clause. Inside a realm, `project` → `workspace` → `global` decides what `record_search` may return.
+- **Retrieval is pull-only.** Nothing is injected into `SYSTEM.md` or into a turn prefix. Context arrives when the model calls `record_search` or `record_read`, or when a person runs `/record pickup`. A pending project handoff shows up as one footer status, and that is the whole ambient footprint.
+- **A note records what it was true against.** `record_save` stamps an `anchor` — `sessionId`, `leafEntryId`, `cwd`, `projectRoot`, the `.jj`/`.git` revision, and a size/mtime/SHA-256 prefix for every file listed in `files`. Every read re-checks those bytes and reports `verified`, `modified`, `missing`, or `unanchored`. A rewritten file is caught even when its mtime is preserved.
+
+## Install & try in 30 seconds
+
+Requirements: Node.js 22.19 or later, and Pi. `node:sqlite` is the only storage dependency; there is no build step and no runtime package to install.
+
+1. Configure realms before first use. Unmatched directories fall into a shared `default` realm, so do not mix identities before this file exists.
 
 ```json
 {
@@ -15,26 +36,63 @@ pi-session-record 为 Pi 保存可检索的历史轨迹（trace）与显式笔�
 }
 ```
 
-前缀必须是绝对路径。每个分区可配置一个路径或路径数组；最长匹配优先。配置变更不会迁移既有记录。安装需要支持 `node:sqlite` 的 Node.js 和支持结构化工具输出的 Pi。
+Write it to `~/.pi/agent/session-record/config.json`. Every path must be absolute; an array is accepted for a realm with several roots; the longest matching prefix wins.
+
+2. Try it for one session, then install it for daily use:
 
 ```sh
-pi -e ./src/extension.ts
-# 验证后可选：持久安装本地包
-pi install "$PWD"
+pi -e npm:pi-session-record
+pi install npm:pi-session-record
 ```
 
-## 使用
+From a checkout, use `pi -e ./src/extension.ts`.
 
-- `record_search` 默认检索活跃笔记和本项目轨迹。指定 `scope: "workspace"` 可检索同一分区中的其他项目轨迹。
-- `record_read` 可按笔记 ID 展开正文（单次默认 8 000 字符，用 `offset` 续读），或按会话 ID 和条目 ID 读取有限窗口。窗口以目标条目开头，返回分页的正文与工具证据；其余条目只给 240 字符预览，需用其 `entryId` 重新读取才能展开。继续读取目标条目时，用返回的 `textNextOffset`、`nestedCallsNextOffset` 或 `toolCallsNextOffset`。
-- `record_save` 显式保存结论、踩坑记录、配方或交接事项。传入 `files` 可锚定源码，传入 `request` 可安全重试。
-- `record_update` 可结单、归档、重开、扩大可见范围或清除记录。清除须经交互确认。
-- `/record` 打开交互菜单。可用子命令为 `search`、`pickup`、`save`、`edit`、`sync`、`stats` 和 `rebuild`。
+3. Ask for a handoff in one session and pick it up in the next:
 
-笔记和索引均以明文保存在 `~/.pi/agent/session-record/`，不应提交或同步到未加密的存储。全局笔记不得携带本地文件锚点或分区内取代链接；设置为全局前，请检查正文和标签是否含身份敏感信息。清除轨迹索引不会改写 Pi 的源会话。
+```text
+record_save({ noteKind: "handoff", title: "Index rebuild", body: "…" })
+/record pickup
+```
 
-直接编辑 `notes/rec_<8hex>.md` 时，请保留文件头元数据。`/record sync` 可立即重索引外部编辑并导入新增会话字节；`/record rebuild` 可重新生成派生索引。
+## The four tools
 
-全文搜索先限定候选数量，再按可见性和筛选条件排序。找不到较早的条目时，请增加更具体的关键词，或者用已知 ID 直接读取。
+| Tool | What it does |
+|---|---|
+| `record_search` | Ranked discovery over active notes and session-grouped trace handles, filtered by `query`, `noteKind`, `status`, `scope`, `touchedPath` and `since`. Returns compact handles, never bodies. |
+| `record_read` | One note slice (8 000 characters by default, pageable by `offset`) with live freshness and supersession links, or one session branch window. The window leads with the focused entry and its paged text and tool evidence; the entries around it carry 240-character previews and expand when read as the focused `entryId`. |
+| `record_save` | Create a `decision`, `gotcha`, `reference` or `handoff` with an automatic anchor, optional `files`, optional `supersedes`, and a `request` key that makes a retried call return the original note. |
+| `record_update` | `resolve`, `archive`, `reopen`, `promote` (widen the scope), or `purge`. Purge deletes bytes and requires an interactive confirmation, so it refuses to run headless. |
 
-运行 `npm test` 可检查存储行为，无需模型凭据。完整契约见 [设计概览](docs/design/zh-CN/01-overview.md)。
+`/record` is the human side of the same store: `search`, `pickup`, `save`, `edit`, `sync` (import new session bytes), `stats`, and `rebuild`.
+
+## What lands on disk
+
+| Path | Content |
+|---|---|
+| `config.json` | Realm roots. Read on every resolve; changing it never migrates existing records. |
+| `realms/<realm>/index.sqlite` | Traces, note metadata mirrors, and the FTS5 postings for one realm. Derived: it can be rebuilt from the Markdown and the base tables. |
+| `realms/<realm>/notes/rec_<8hex>.md` | One note per file, written through a temporary file, `fsync` and `rename(2)`. The header holds the metadata. Edit the body, tags and title by hand; `/record sync` reindexes it. |
+| `global/index.sqlite`, `global/notes/` | The machine-wide store for de-identified `global` notes. Traces never enter it. |
+
+Directories are `0700` and files are `0600`. Everything is plaintext: keep `~/.pi/agent/session-record/` out of public repositories and unencrypted shares.
+
+## Limits worth knowing
+
+- **File-touch coverage has a floor.** A shell redirection inside `bash`, an external build tool, or a nested call whose arguments the host dropped leaves no structured path. Those records say `incompleteNested: true` instead of pretending otherwise.
+- **`freshness` verifies anchored bytes only.** Behaviour that depends on files you did not list, on services, or on system packages can change while a note still reads `verified`.
+- **Search prunes candidates before it ranks.** An older entry with a common word may fall outside the candidate set; add a more specific term or read it by its known ID.
+- **A realm is isolation from other session paths, not from your own account.** Anything running as you can read every realm. `purge` also leaves Pi's own `.jsonl` transcript untouched.
+
+## Documentation
+
+| File | Content |
+|---|---|
+| [docs/design/01-overview.md](docs/design/01-overview.md) | The mental model, the ten cross-cutting contracts, and the honest limits. |
+| [docs/design/00-terminology.md](docs/design/00-terminology.md) | Fixed vocabulary: `trace`, `note`, `realm`, `scope`, `anchor`, `freshness`, and the retired terms. |
+| [docs/design/zh-CN/](docs/design/zh-CN/) | The `zh-CN` mirror of both documents, maintained heading for heading. |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Development setup, verification commands, and release steps. |
+| [CHANGELOG.md](CHANGELOG.md) · [SECURITY.md](SECURITY.md) | Release history and vulnerability reporting. |
+
+## License
+
+[MPL-2.0](LICENSE)
