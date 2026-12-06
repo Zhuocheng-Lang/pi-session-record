@@ -58,8 +58,8 @@ record_save({ noteKind: "handoff", title: "索引重建", body: "…" })
 
 | 工具 | 作用 |
 |---|---|
-| `record_search` | 在活跃笔记与按会话聚合的轨迹句柄上排序检索，可按 `query`、`noteKind`、`status`、`scope`、`touchedPath`、`since` 过滤。只返回紧凑句柄，不返回正文。 |
-| `record_read` | 展开一条笔记切片（默认 8 000 字符，可用 `offset` 续读），附带实时 `freshness` 与取代链；或展开一个会话分支窗口。窗口以目标条目开头，返回分页的正文与工具证据，周围条目只给 240 字符预览，以其作为 `entryId` 重新读取才展开。 |
+| `record_search` | 在活跃笔记与按会话聚合的轨迹句柄上排序检索，可按 `query`、`noteKind`、`status`、`scope`、`touchedPath`、`since` 过滤。只返回紧凑句柄（不含正文、不含字节戳），被文本上限挤掉的句柄数由 `omitted` 报出。 |
+| `record_read` | 展开一条笔记切片（默认 8 000 字符，可用 `offset` 续读），附带实时 `freshness` 与取代链；或展开一个会话分支窗口。窗口以目标条目开头，返回分页的正文与工具证据；周围条目只给计数与 240 字符预览，以其作为 `entryId` 重新读取才展开，被 12 000 字符上限挤掉的条目数由 `omittedEntries` 报出。 |
 | `record_save` | 创建 `decision`、`gotcha`、`reference` 或 `handoff`，自动采集 `anchor`，可选 `files` 与 `supersedes`；传入 `request` 后重试会返回首次创建的笔记。 |
 | `record_update` | `resolve`、`archive`、`reopen`、`promote`（扩大可见范围）或 `purge`。清除会删除字节，必须经过交互确认，无界面环境直接拒绝。 |
 
@@ -81,6 +81,11 @@ record_save({ noteKind: "handoff", title: "索引重建", body: "…" })
 - **文件触碰有检测下限。** `bash` 里的重定向、外部构建工具，或宿主丢弃参数的内层调用都不会留下结构化路径。这些记录标记 `incompleteNested: true`，而不是假装覆盖完整。
 - **`freshness` 只校验已锚定的字节。** 依赖未列出的文件、网络服务或系统包的行为可能已经改变，而笔记仍显示 `verified`。
 - **检索先裁剪候选再排序。** 只含常见词的旧条目可能落在候选集之外；请补上更具体的词，或用已知 ID 直接读取。
+- **返回结果按字符设限，不只是按条目数。** 分支窗口与检索页会裁掉尾部以留在 12 000 字符以内，并报出 `omittedEntries` 或 `omitted`；需要更多内容时应收窄请求，而不是指望溢出。
+- **文件头损坏的笔记会被跳过，而不是让整个分区失败。** 检索与同步略过该文件，`/record stats` 在 `broken` 下列出它，`/record edit <id>` 会返回原文，便于修好文件头。
+- **`request` 键只在写入它的可见范围内生效。** 项目级的键只匹配同一个 `projectRoot`，因此同一键在同分区的另一个项目或另一个分区都会生成自己的笔记。
+- **外部编辑靠 `(mtime, size)` 发现。** 经 `record_save`、`record_update` 或 `/record edit` 写入的内容会自己重索引，两个字段撞上也能落库；而保留这两个字段的手工编辑（粗粒度时间戳文件系统在一个时间刻度内即可做到）要等文件 mtime 变化或执行 `/record rebuild` 才会被看到。
+- **`context_edit` 只隐藏被替换的条目，替换后的正文不入索引。** 宿主 `/tree` 的删除同样保留已经入库的 `trace` 行，因为飞行记录仪保存的是当时观测到的事实。
 - **分区隔离的是不同会话路径，不是你的账号。** 以你的身份运行的任何程序都能读到所有分区。`purge` 也不会改动 Pi 自己写的 `.jsonl` 会话文件。
 
 ## 文档

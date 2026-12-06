@@ -4,6 +4,21 @@ All notable changes to pi-session-record are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A note file that no longer parses no longer fails `sync` and every `record_save` in its realm, which also left unindexed files on disk. The file is skipped, `/record stats` lists it under `broken`, and `/record edit <id>` returns its source so the header can be repaired.
+- `record_read` trace windows are bounded by characters rather than only by entry count. Context entries now carry `goalCount`/`touchCount` and a preview instead of eight goals and sixteen paths each, so a dense window no longer returns JSON cut in half; `omittedEntries` reports what the cap left out.
+- `record_search` trims its own payload to the same cap, dropping the weakest trace hits and then notes, and reports `omitted`. Its handles carry one goal, three touched paths and no byte stamps, because a handle identifies a note while `record_read` returns provenance. A note read shrinks its body slice instead of overflowing, a focused trace entry trims its own `goals`/`touches` when they would not fit, and the last-resort text guard emits a short actionable message rather than a cut string.
+- A `request` key is digested with its `scope` and, for `project`, its `projectRoot`. The same key in a sibling project used to fail with "Request already owns a note outside this project"; it now creates its own note. A bare `{ request }` retry still returns the original record.
+- `record_save` builds its `anchor` before taking the write lock, so it no longer spawns `jj` or `git` and hashes up to 32 files while another process waits for the realm.
+- `record_save`, `record_update` and `/record edit` reindex the file they just wrote instead of trusting `(mtime, size)`, so a same-size edit inside one timestamp tick is no longer lost.
+- A malformed `config.json` names the file and the reason instead of surfacing a raw `SyntaxError` or `TypeError`.
+
+### Changed
+
+- `/record pickup` labels carry scope and `freshness`, list project handoffs before workspace ones, and warn when a picked handoff's anchor changed. `/record sync` reports the note files it had to skip.
+- The publish workflow installs the Pi CLI before `prepublishOnly`, so a release is gated by the same host contract tests CI runs.
+
 ## [0.1.0] - 2026-12-06
 
 ### Added

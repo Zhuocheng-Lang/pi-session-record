@@ -272,9 +272,9 @@ Ambient prompt injection mutates `~/.pi/agent/SYSTEM.md` or prepends hidden cont
 
 ### `focused entry`
 
-A `focused entry` is the `trace` entry named by `record_read({ sessionId, entryId })`. It leads the returned window and carries the paged `text`, `nestedCalls`, and `toolCalls` evidence.
+A `focused entry` is the `trace` entry named by `record_read({ sessionId, entryId })`. It leads the returned window and carries the paged `text`, `nestedCalls`, and `toolCalls` evidence, plus its `goals` and `touches` while they fit the text cap.
 
-The other entries in the window are context only: each returns a 240-character `text` preview with `focused: false`, and becomes a `focused entry` when a later `record_read` names it as `entryId`.
+The other entries in the window are context only: each returns `goalCount`, `touchCount` and a 240-character `text` preview with `focused: false`, and becomes a `focused entry` when a later `record_read` names it as `entryId`. A window that would exceed the cap drops trailing entries and reports the count in `omittedEntries`.
 
 `01-overview.md` §7 (`C2`, `C3`) and §8 depend on this term.
 

@@ -101,7 +101,7 @@ tracks:
 
 ### C2. 零常态提示词税与有界三通道返回
 
-扩展绝不修改 `~/.pi/agent/SYSTEM.md` 或每轮系统提示词前缀。`session_start` 仅通过 `ctx.ui.setStatus()` 向人类展示当前项目待接手的 `handoff` 数量。所有工具均声明 `outputSchema`，同时返回面向模型的有界 `content`、面向 `codemode` 的强类型 `structuredContent` 以及面向 TUI 的 `details`。模型可见文本上限为 12 000 字符，因此 `note` 正文切片默认 8 000 字符，`trace` 窗口以 `focused entry` 开头，其余条目只返回 240 字符预览。
+扩展绝不修改 `~/.pi/agent/SYSTEM.md` 或每轮系统提示词前缀。`session_start` 仅通过 `ctx.ui.setStatus()` 向人类展示当前项目待接手的 `handoff` 数量。所有工具均声明 `outputSchema`，同时返回面向模型的有界 `content`、面向 `codemode` 的强类型 `structuredContent` 以及面向 TUI 的 `details`。模型可见文本上限为 12 000 字符，因此 `note` 正文切片默认 8 000 字符，`trace` 窗口以 `focused entry` 开头，其余条目只返回计数与 240 字符预览。窗口或检索页若会超出上限，会自行裁掉尾部并报出 `omittedEntries` 或 `omitted`，模型因此永远拿不到被切断一半的 JSON。
 
 ### C3. `codemode` 与会话树一等公民提取
 
@@ -117,7 +117,7 @@ tracks:
 
 ### C6. 纯文本 Markdown 持有 `note` 真相，SQLite 仅作 `derived index`
 
-每条 `note` 均通过写临时文件、`fsync` 与原子 `rename(2)` 落盘为 `notes/rec_<8hex>.md`。`index.sqlite` 仅镜像元数据与 FTS5 倒排表；人类在外部直接编辑 `notes/rec_<8hex>.md` 后可通过 `mtimeMs` 与 `size` 增量重索引，且 FTS5 表损坏时可随时从 `notes/rec_<8hex>.md` 与基础 `trace` 表无损重建。
+每条 `note` 均通过写临时文件、`fsync` 与原子 `rename(2)` 落盘为 `notes/rec_<8hex>.md`。`index.sqlite` 仅镜像元数据与 FTS5 倒排表；人类在外部直接编辑 `notes/rec_<8hex>.md` 后可通过 `mtimeMs` 与 `size` 增量重索引，且 FTS5 表损坏时可随时从 `notes/rec_<8hex>.md` 与基础 `trace` 表无损重建。扩展自己写入的笔记不再依赖这两个字段判定是否变更；解析失败的文件只会被跳过而不会拖垮整个存储：`/record stats` 在 `broken` 下列出它，`/record edit` 返回原文用于修复。
 
 ### C7. 中英双通道加代码标识符拆词的 `O(K)` 检索
 
@@ -125,7 +125,7 @@ tracks:
 
 ### C8. 声明式重放安全与幂等导入
 
-`record_search` 与 `record_read` 纯只读无副作用。`trace` 同步按 `(sessionId, entryId)` 幂等去重，`incremental tailer` 按 `(sessionFile, inode, byteOffset)` 推进水位线。`record_save` 支持可选 `request key` 执行不覆盖发布，中断重试会直接返回首次创建的 `rec_<8hex>` 句柄。
+`record_search` 与 `record_read` 纯只读无副作用。`trace` 同步按 `(sessionId, entryId)` 幂等去重，`incremental tailer` 按 `(sessionFile, inode, byteOffset)` 推进水位线。`record_save` 支持可选 `request key` 执行不覆盖发布，中断重试会直接返回首次创建的 `rec_<8hex>` 句柄。幂等键与其 `scope` 一起摘要，`project` 作用域还计入 `projectRoot`，因此同一键不会串到同分区的另一个项目。
 
 ### C9. 多进程 WAL 并发安全与非致命降级
 
@@ -144,7 +144,7 @@ Agent 可在契约范围内自主执行结单、取代、归档、重开与提�
 | 接口表面 | 职责 |
 |---|---|
 | `record_search` | 按 `query`、`noteKind`、`status`、`scope`、`touchedPath` 与 `since` 对 `note` 及按会话聚合的 `trace` 句柄做排序检索与过滤列举。 |
-| `record_read` | 有界展开单条 `rec_<8hex>` `note`（含实时 `freshness` 与取代链）或展开指定 `sessionId` 在 `entryId` 前后的分支窗口。窗口以目标条目开头，返回分页正文与工具证据；其余条目只带 240 字符预览，需以其作为 `entryId` 重新读取才能展开。 |
+| `record_read` | 有界展开单条 `rec_<8hex>` `note`（含实时 `freshness` 与取代链）或展开指定 `sessionId` 在 `entryId` 前后的分支窗口。窗口以目标条目开头，返回分页正文与工具证据；其余条目只带计数与 240 字符预览，需以其作为 `entryId` 重新读取才能展开，被文本上限挤掉的条目数由 `omittedEntries` 报出。 |
 | `record_save` | 显式创建 `decision`、`gotcha`、`reference` 或 `handoff` `note`，自动采集 `anchor`，支持 `supersedes` 原子取代与 `request key` 幂等键。 |
 | `record_update` | 对已有记录执行状态或作用域转换：`action: "resolve"`、`action: "archive"`、`action: "reopen"`、`action: "promote"` 以及受人类门禁保护的 `action: "purge"`。 |
 | `/record` | 人类交互式检索面板、一键拾取 `handoff` 入编辑器、直接编辑 `note`、增量同步历史 JSONL 与查看 `realm` 统计。 |
@@ -168,4 +168,6 @@ Agent 可在契约范围内自主执行结单、取代、归档、重开与提�
 - **文件触碰索引存在结构性检测下界。** `bash` 命令内部的重定向（`cmd > out.txt`）、外部构建脚本以及因体积超限被宿主丢弃了 `arguments` 的嵌套调用，不存在结构化 `path` 参数。这类记录会置位 `incompleteNested: true`，绝不伪装成完整覆盖。
 - **`freshness: "verified"` 仅证明锚定文件的字节未变。** 受未锚定间接依赖、远端接口或系统软件包支配的行为可能在锚定文件未动时已经改变。未传 `files` 的笔记一律标为 `unanchored`。
 - **跨 `realm` 记录在构造上互不可见。** 在 `school` 会话中无法通过任何工具参数检索或读取 `personal` 的记录；切换到对应目录下启动会话是访问该分区的唯一途径。
+- **被替换的条目只是被隐藏，不会重新入索引。** `context_edit` 会把目标条目从检索结果与窗口中移除，但宿主展示给模型的替换正文不进入本扩展的索引；`/tree` 的删除同样保留已经观测入库的 `trace` 行。
+- **外部编辑靠 `(mtime, size)` 发现。** 经扩展写入的内容会自己重索引；保留这两个字段的手工编辑（粗粒度时间戳文件系统在一个时间刻度内即可做到）要等 mtime 变化或执行 `/record rebuild` 才会生效。
 - **本地磁盘采用明文存储。** 为了让符号名、配置键名与报错原文可精确检索，数据以明文存放在 `0700` 目录与 `0600` 文件中；`~/.pi/agent/session-record/` 严禁提交至公开仓库或未加密网盘。

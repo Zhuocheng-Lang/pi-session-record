@@ -58,8 +58,8 @@ record_save({ noteKind: "handoff", title: "Index rebuild", body: "…" })
 
 | Tool | What it does |
 |---|---|
-| `record_search` | Ranked discovery over active notes and session-grouped trace handles, filtered by `query`, `noteKind`, `status`, `scope`, `touchedPath` and `since`. Returns compact handles, never bodies. |
-| `record_read` | One note slice (8 000 characters by default, pageable by `offset`) with live freshness and supersession links, or one session branch window. The window leads with the focused entry and its paged text and tool evidence; the entries around it carry 240-character previews and expand when read as the focused `entryId`. |
+| `record_search` | Ranked discovery over active notes and session-grouped trace handles, filtered by `query`, `noteKind`, `status`, `scope`, `touchedPath` and `since`. Returns compact handles — no bodies, no byte stamps — and `omitted` reports the handles the text cap left out. |
+| `record_read` | One note slice (8 000 characters by default, pageable by `offset`) with live freshness and supersession links, or one session branch window. The window leads with the focused entry and its paged text and tool evidence; the entries around it carry counts and 240-character previews, expand when read as the focused `entryId`, and `omittedEntries` reports what the 12 000-character cap left out. |
 | `record_save` | Create a `decision`, `gotcha`, `reference` or `handoff` with an automatic anchor, optional `files`, optional `supersedes`, and a `request` key that makes a retried call return the original note. |
 | `record_update` | `resolve`, `archive`, `reopen`, `promote` (widen the scope), or `purge`. Purge deletes bytes and requires an interactive confirmation, so it refuses to run headless. |
 
@@ -81,6 +81,11 @@ Directories are `0700` and files are `0600`. Everything is plaintext: keep `~/.p
 - **File-touch coverage has a floor.** A shell redirection inside `bash`, an external build tool, or a nested call whose arguments the host dropped leaves no structured path. Those records say `incompleteNested: true` instead of pretending otherwise.
 - **`freshness` verifies anchored bytes only.** Behaviour that depends on files you did not list, on services, or on system packages can change while a note still reads `verified`.
 - **Search prunes candidates before it ranks.** An older entry with a common word may fall outside the candidate set; add a more specific term or read it by its known ID.
+- **A payload is bounded by characters, not only by counts.** A branch window and a search page trim their tail to stay inside 12 000 characters and report `omittedEntries` or `omitted`; ask for fewer records rather than expecting the overflow.
+- **A note file that no longer parses is skipped, not fatal.** Search and sync pass over the file instead of failing the store, `/record stats` lists it under `broken`, and `/record edit <id>` returns its source so the header can be repaired.
+- **A `request` key is answered inside the scope that wrote it.** A project key matches only that `projectRoot`, so the same key in a sibling project or another realm creates its own note.
+- **External edits are detected by `(mtime, size)`.** A write made through `record_save`, `record_update` or `/record edit` reindexes itself, so it lands even when both fields collide. A hand edit that keeps both, which a coarse-timestamp filesystem allows inside one tick, stays invisible until the file's mtime moves or `/record rebuild` runs.
+- **A `context_edit` hides the entry it replaces; the replacement text is not indexed.** Host `/tree` deletion likewise leaves the `trace` rows that already exist, because the flight recorder keeps what was observed.
 - **A realm is isolation from other session paths, not from your own account.** Anything running as you can read every realm. `purge` also leaves Pi's own `.jsonl` transcript untouched.
 
 ## Documentation

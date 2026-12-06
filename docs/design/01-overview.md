@@ -101,7 +101,7 @@ Every operation in `pi-session-record` satisfies these ten contracts:
 
 ### C2. Zero ambient prompt tax and bounded three-channel results
 
-The extension leaves `~/.pi/agent/SYSTEM.md` and per-turn prompt prefixes untouched. At `session_start`, pending `project` `handoff` counts appear only in `ctx.ui.setStatus()` for the human operator. Every tool declares `outputSchema` and returns bounded `content` for the LLM, typed `structuredContent` for `codemode`, and `details` for TUI rendering. Model-visible text is capped at 12 000 characters, so a `note` body slice defaults to 8 000 characters and a `trace` window leads with its `focused entry` while the surrounding entries return 240-character previews.
+The extension leaves `~/.pi/agent/SYSTEM.md` and per-turn prompt prefixes untouched. At `session_start`, pending `project` `handoff` counts appear only in `ctx.ui.setStatus()` for the human operator. Every tool declares `outputSchema` and returns bounded `content` for the LLM, typed `structuredContent` for `codemode`, and `details` for TUI rendering. Model-visible text is capped at 12 000 characters, so a `note` body slice defaults to 8 000 characters and a `trace` window leads with its `focused entry` while the surrounding entries return counts and 240-character previews. A window or search page that would exceed the cap trims its own tail and reports `omittedEntries` or `omitted`, so the model never receives a JSON string cut in half.
 
 ### C3. First-class `codemode` and session-tree extraction
 
@@ -117,7 +117,7 @@ When `ctx.sessionManager.getSessionFile()` returns `undefined` (`pi --no-session
 
 ### C6. Plain Markdown files own `note` truth; SQLite owns the `derived index`
 
-Each `note` writes `notes/rec_<8hex>.md` via temporary file, `fsync`, and atomic `rename(2)`. `index.sqlite` mirrors metadata and FTS5 postings; external edits to `notes/rec_<8hex>.md` are detected via `mtimeMs` and `size`, and FTS5 tables can be rebuilt from `notes/rec_<8hex>.md` and base `trace` tables at any time.
+Each `note` writes `notes/rec_<8hex>.md` via temporary file, `fsync`, and atomic `rename(2)`. `index.sqlite` mirrors metadata and FTS5 postings; external edits to `notes/rec_<8hex>.md` are detected via `mtimeMs` and `size`, and FTS5 tables can be rebuilt from `notes/rec_<8hex>.md` and base `trace` tables at any time. A note the index wrote itself is reindexed without consulting those fields, and a file that no longer parses is skipped instead of failing the store: `/record stats` reports it under `broken` and `/record edit` returns its source for repair.
 
 ### C7. `O(K)` retrieval with CJK and code-identifier tokenization
 
@@ -125,7 +125,7 @@ Each `note` writes `notes/rec_<8hex>.md` via temporary file, `fsync`, and atomic
 
 ### C8. Declared replay safety and idempotent ingestion
 
-`record_search` and `record_read` are side-effect-free. `trace` sync is idempotent on `(sessionId, entryId)`, and the `incremental tailer` advances on `(sessionFile, inode, byteOffset)`. `record_save` honors an optional `request key` with no-replace publication so retrying an interrupted call returns the original `rec_<8hex>` handle.
+`record_search` and `record_read` are side-effect-free. `trace` sync is idempotent on `(sessionId, entryId)`, and the `incremental tailer` advances on `(sessionFile, inode, byteOffset)`. `record_save` honors an optional `request key` with no-replace publication so retrying an interrupted call returns the original `rec_<8hex>` handle. A key is digested together with its `scope` and, for `project`, with its `projectRoot`, so one key cannot answer a sibling project.
 
 ### C9. Multi-process WAL safety and non-fatal degradation
 
@@ -144,7 +144,7 @@ Four model tools, one slash command, and one footer indicator cover the entire m
 | Surface | Role |
 |---|---|
 | `record_search` | Ranked discovery and filtering over `note` and session-grouped `trace` handles by `query`, `noteKind`, `status`, `scope`, `touchedPath`, and `since`. |
-| `record_read` | Bounded inspection of one `rec_<8hex>` `note` (with live `freshness` and supersession links) or one `sessionId` branch window around `entryId`. The window leads with the focused entry and its paged text and tool evidence; the surrounding entries carry 240-character previews and are expanded by reading them as the focused `entryId`. |
+| `record_read` | Bounded inspection of one `rec_<8hex>` `note` (with live `freshness` and supersession links) or one `sessionId` branch window around `entryId`. The window leads with the focused entry and its paged text and tool evidence; the surrounding entries carry counts and 240-character previews, expand when read as the focused `entryId`, and `omittedEntries` reports what the text cap left out. |
 | `record_save` | Explicit creation of a `decision`, `gotcha`, `reference`, or `handoff` `note` with automatic `anchor` capture, optional `supersedes`, and `request key` idempotency. |
 | `record_update` | State and scope transitions on existing records: `action: "resolve"`, `action: "archive"`, `action: "reopen"`, `action: "promote"`, and principal-gated `action: "purge"`. |
 | `/record` | Human interactive browser, `handoff` pickup into the editor, direct `note` editing, incremental JSONL sync, and `realm` statistics. |
@@ -168,4 +168,6 @@ Four model tools, one slash command, and one footer indicator cover the entire m
 - **File-touch indexing has a structural detection floor.** Shell redirections inside `bash` (`cmd > out.txt`), external build tools, and nested calls whose `arguments` Pi dropped for size leave no structured `path` parameter. Those records carry `incompleteNested: true` rather than claiming complete coverage.
 - **`freshness: "verified"` proves byte identity of anchored files only.** Behavior governed by unanchored transitive files, network services, or system packages can change while anchored files stay untouched. Notes saved without `files` report `unanchored`.
 - **Cross-`realm` records are invisible by construction.** A session inside `school` cannot search or read `personal` records through tool parameters; switching directories into that `realm` is the only way to open its store.
+- **A replaced entry is hidden, not re-indexed.** `context_edit` removes its target from search results and from windows, but the replacement content the host shows the model is not indexed here, and `/tree` deletion leaves the `trace` rows that were already observed.
+- **External edits are detected by `(mtime, size)`.** A write made through the extension reindexes itself; a hand edit that preserves both fields, which a coarse-timestamp filesystem permits inside one tick, becomes visible when the mtime moves or `/record rebuild` runs.
 - **On-disk files are unredacted local plaintext.** Preserving exact symbol names, config keys, and error strings requires storing raw text under `0700` directories and `0600` files; `~/.pi/agent/session-record/` must stay excluded from public repositories and unencrypted shares.

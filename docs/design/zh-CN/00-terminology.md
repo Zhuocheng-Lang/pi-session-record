@@ -272,9 +272,9 @@ tracks:
 
 ### `focused entry`（聚焦条目）
 
-`focused entry` 是 `record_read({ sessionId, entryId })` 指定的那条 `trace` 条目。它排在返回窗口的首位，携带分页的 `text`、`nestedCalls` 与 `toolCalls` 证据。
+`focused entry` 是 `record_read({ sessionId, entryId })` 指定的那条 `trace` 条目。它排在返回窗口的首位，携带分页的 `text`、`nestedCalls` 与 `toolCalls` 证据，并在容量允许时带上自身的 `goals` 与 `touches`。
 
-窗口内的其余条目只是上下文：各自返回 240 字符的 `text` 预览并标记 `focused: false`；当后续 `record_read` 以其作为 `entryId` 读取时，它才成为 `focused entry`。
+窗口内的其余条目只是上下文：各自返回 `goalCount`、`touchCount` 与 240 字符的 `text` 预览并标记 `focused: false`；当后续 `record_read` 以其作为 `entryId` 读取时，它才成为 `focused entry`。会超出上限的窗口会裁掉尾部条目，并把数量报在 `omittedEntries` 中。
 
 `01-overview.md` §7（`C2`、`C3`）与 §8 依赖本术语。
 
