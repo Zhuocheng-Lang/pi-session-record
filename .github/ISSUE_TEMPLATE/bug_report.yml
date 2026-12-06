@@ -1,0 +1,110 @@
+name: Bug report
+description: >-
+  A search, read, save, update, purge or sync call behaves differently from the
+  documentation.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report security problems here. Follow
+        [SECURITY.md](https://github.com/Zhuocheng-Lang/pi-session-record/blob/main/SECURITY.md)
+        instead.
+
+        The documented limits in that file are not bugs: records are plaintext,
+        file-touch coverage has a floor, and search prunes candidates before it
+        ranks.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: >-
+        The observed behaviour, with the exact tool result where you can.
+      placeholder: >-
+        record_read on a trace window returned previews for every entry,
+        including the entryId I passed.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      description: >-
+        Quote the README or doc line that led you to expect it, if there is one.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Reproduction
+      description: >-
+        The tool calls, in order, plus the realm configuration with absolute
+        paths removed. Say whether the record came from a live session or from
+        /record sync.
+      render: TypeScript
+      placeholder: |
+        record_save({ noteKind: "handoff", title: "…", body: "…", files: ["src/a.ts"] })
+        record_read({ id: "rec_1a2b3c4d" })
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: pi-session-record version
+      description: From package.json, or the tag in your install command.
+      placeholder: 0.1.0
+    validations:
+      required: true
+
+  - type: input
+    id: pi-version
+    attributes:
+      label: Pi version
+      placeholder: 1.8.0
+    validations:
+      required: true
+
+  - type: input
+    id: platform
+    attributes:
+      label: Distribution and Node.js version
+      description: Output of uname -srm and node --version.
+      placeholder: Linux 6.16.7-arch1-1 x86_64, node v22.19.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Record kind
+      options:
+        - trace
+        - note
+        - both
+        - not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: >-
+        The tool output or the /record stats line. Redact absolute paths you do
+        not want public.
+      render: Text
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched the existing issues.
+          required: true
+        - label: This is not a security report.
+          required: true

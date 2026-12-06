@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: node ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The floor declared by engines, plus the current release. Everything
+        # between them is covered by the two ends.
+        node: ['22.19.0', '26']
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      # A lockfile that drifted from package.json fails here.
+      - name: Install
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      # Two suites start a real pi process through --mode rpc. Installing the
+      # CLI keeps that host contract checked instead of skipped.
+      - name: Install the Pi host
+        run: npm install --global @earendil-works/pi-coding-agent@1.8.0
+
+      - name: Test
+        run: npm test
+
+      # Prints the published file list. A files entry that stopped matching the
+      # extension, the license or the docs shows up here.
+      - name: Check the published tarball
+        run: npm run pack:check
