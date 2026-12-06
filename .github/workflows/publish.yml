@@ -11,6 +11,10 @@ on:
         description: dist-tag to publish under
         required: true
         default: latest
+      verify:
+        description: Only check the Trusted Publisher link; publish nothing
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -40,15 +44,53 @@ jobs:
           # runner's .npmrc, which is how the fallback token reaches npm.
           registry-url: 'https://registry.npmjs.org'
 
+      # Checks the npm Trusted Publisher link without publishing anything.
+      # GitHub mints an OIDC token for this workflow, and npm answers with a
+      # short-lived publish token only when the trusted publisher names this
+      # repository and this workflow file. Run it after configuring the link,
+      # or when a tag publish fails with ENEEDAUTH and OIDC is suspect.
+      - name: Verify the Trusted Publisher link
+        if: inputs.verify == true
+        run: |
+          id_token=$(curl -sS \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=npm:registry.npmjs.org" \
+            | jq -r '.value // empty')
+          test -n "$id_token" || {
+            echo 'GitHub returned no OIDC token; check id-token: write.'
+            exit 1
+          }
+          api='/-/npm/v1/oidc/token/exchange/package/pi-session-record'
+          body=$(mktemp)
+          code=$(curl -sS -o "$body" -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $id_token" \
+            -H 'Content-Type: application/json' --data '{}' \
+            "https://registry.npmjs.org$api")
+          echo "token exchange answered HTTP $code"
+          if [ "$code" != '200' ]; then
+            echo 'No trusted publisher names this repository and workflow.'
+            cat "$body"
+            exit 1
+          fi
+          jq -e '.token | length > 0' "$body" >/dev/null || {
+            echo 'HTTP 200 without a token in the body.'
+            cat "$body"
+            exit 1
+          }
+          length=$(jq -r '.token | length' "$body")
+          echo "Trusted Publisher link works; npm minted ${length} chars."
+
       - name: Install
+        if: inputs.verify != true
         run: npm ci
 
       - name: Refuse a tag that disagrees with package.json
-        if: startsWith(github.ref, 'refs/tags/')
+        if: inputs.verify != true && startsWith(github.ref, 'refs/tags/')
         run: |
           version=$(node -p "require('./package.json').version")
           test "${GITHUB_REF_NAME}" = "v$version" || {
-            echo "tag ${GITHUB_REF_NAME} does not match package.json version $version"
+            echo "tag ${GITHUB_REF_NAME} does not match" \
+              "package.json version $version"
             exit 1
           }
 
@@ -57,13 +99,14 @@ jobs:
       # runs again for a version the registry already holds. The registry
       # answers a second upload of one version with a 403, which reads as a
       # broken pipeline for a release that already shipped. The version decides
-      # instead: a version on the registry is a no-op, and a missing one is the
-      # upload.
+      # instead: a version on the registry is a no-op, and a missing one is
+      # the upload.
       #
       # The registry is read over HTTPS rather than through npm, so the answer
       # does not depend on which credential the runner happens to hold.
       - name: Look the version up in the registry
         id: registry
+        if: inputs.verify != true
         run: |
           name=$(node -p "require('./package.json').name")
           version=$(node -p "require('./package.json').version")
@@ -93,7 +136,9 @@ jobs:
       # Without it, the NPM_TOKEN secret is the fallback, so the pipeline works
       # before that web configuration exists.
       - name: Publish
-        if: steps.registry.outputs.published == 'false'
-        run: npm publish --provenance --access public --tag "${{ inputs.tag || 'latest' }}"
+        if: inputs.verify != true && steps.registry.outputs.published == 'false'
+        run: >-
+          npm publish --provenance --access public
+          --tag "${{ inputs.tag || 'latest' }}"
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
