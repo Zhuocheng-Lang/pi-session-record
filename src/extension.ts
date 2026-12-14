@@ -4,59 +4,18 @@
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Type, type TSchema, type Static } from 'typebox';
 import { Value } from 'typebox/value';
+import {
+  kind, noteDetail, noteRead, output, results, save, search, traceDetail, traceRead, update, updateResult,
+} from './pi/schemas.ts';
 import { join } from 'node:path';
-import { TEXT_CAP, resolveIdentity } from './core/storage.ts';
+import { resolveIdentity } from './domain/identity.ts';
+import { TEXT_CAP } from './pi/text.ts';
 import { Notes } from './core/notes.ts';
 import { Traces } from './core/traces.ts';
+import { pickupHandoff } from './pi/handoff.ts';
+import { freshnessLabel } from './pi/presentation.ts';
+import { reviewPublication } from './pi/publish.ts';
 
-const id = Type.String({pattern:'^rec_[0-9a-f]{8}$'});
-const short = Type.String({minLength:1,maxLength:1024});
-const body = Type.String({minLength:1,maxLength:64000});
-const kind = Type.Union([Type.Literal('decision'),Type.Literal('gotcha'),Type.Literal('reference'),Type.Literal('handoff')]);
-const scope = Type.Union([Type.Literal('project'),Type.Literal('workspace'),Type.Literal('global')]);
-const status = Type.Union([Type.Literal('active'),Type.Literal('resolved'),Type.Literal('archived'),Type.Literal('superseded'),Type.Literal('all')]);
-const filters = {scope:Type.Optional(scope),limit:Type.Optional(Type.Integer({minimum:1,maximum:30}))};
-const search = Type.Object({...filters,query:Type.Optional(Type.String({maxLength:1024})),noteKind:Type.Optional(kind),status:Type.Optional(status),touchedPath:Type.Optional(short),since:Type.Optional(short)});
-const noteRead = Type.Object({id,offset:Type.Optional(Type.Integer({minimum:0})),limit:Type.Optional(Type.Integer({minimum:1,maximum:8000}))});
-const offset = Type.Optional(Type.Integer({minimum:0,maximum:Number.MAX_SAFE_INTEGER}));
-const traceRead = Type.Object({...filters,sessionId:short,entryId:Type.Optional(short),before:Type.Optional(Type.Integer({minimum:0,maximum:15})),after:Type.Optional(Type.Integer({minimum:0,maximum:15})),offset,nestedOffset:offset,toolOffset:offset});
-const save = Type.Object({noteKind:kind,title:short,body,scope:Type.Optional(scope),files:Type.Optional(Type.Array(short,{maxItems:32})),tags:Type.Optional(Type.Array(short,{maxItems:32})),request:Type.Optional(short),supersedes:Type.Optional(Type.Union([id,Type.Array(id,{maxItems:32})]))});
-const update = Type.Union([
-  Type.Object({id,action:Type.Union([Type.Literal('resolve'),Type.Literal('archive'),Type.Literal('reopen'),Type.Literal('purge')])}),
-  Type.Object({id,action:Type.Literal('promote'),scope:Type.Union([Type.Literal('workspace'),Type.Literal('global')])}),
-  Type.Object({sessionId:short,action:Type.Literal('purge'),scope:Type.Optional(Type.Union([Type.Literal('project'),Type.Literal('workspace')]))}),
-]);
-const output = <T extends TSchema>(data:T) => Type.Union([Type.Object({ok:Type.Literal(true),data}),Type.Object({ok:Type.Literal(false),error:Type.String()})]);
-const strings = Type.Array(Type.String());
-const nullable = <T extends TSchema>(schema:T) => Type.Union([schema,Type.Null()]);
-const noteFields = {
-  kind:Type.Literal('note'), id, noteKind:kind, title:Type.String(), scope,
-  status:Type.Union([Type.Literal('active'),Type.Literal('resolved'),Type.Literal('archived'),Type.Literal('superseded')]),
-  createdAt:Type.String(),updatedAt:Type.String(),tags:strings,files:strings,supersedes:strings,supersededBy:strings,
-  freshness:Type.Union([Type.Literal('verified'),Type.Literal('modified'),Type.Literal('missing'),Type.Literal('unanchored')]),
-  modifiedFiles:strings,missingFiles:strings,
-  anchor:Type.Object({sessionId:nullable(Type.String()),leafEntryId:nullable(Type.String()),cwd:nullable(Type.String()),projectRoot:nullable(Type.String()),
-    vcs:nullable(Type.Object({kind:Type.Union([Type.Literal('jj'),Type.Literal('git')]),revision:Type.String()})),
-    fileStamps:Type.Array(Type.Object({path:Type.String(),size:nullable(Type.Number()),mtimeMs:nullable(Type.Number()),sha256Prefix:nullable(Type.String())}))}),
-};
-const noteHandle=Type.Object(noteFields);
-const noteDetail=Type.Object({...noteFields,body:Type.String(),offset:Type.Integer(),totalLength:Type.Integer(),truncated:Type.Boolean()});
-const traceFields={kind:Type.Literal('trace'),sessionId:Type.String(),entryId:Type.String(),timestamp:Type.String(),
-  role:Type.String(),onActiveBranch:Type.Boolean(),incompleteNested:Type.Boolean(),
-  parentId:nullable(Type.String()),parentSession:nullable(Type.String()),projectRoot:Type.String(),
-  goals:strings,goalCount:Type.Integer(),touchCount:Type.Integer(),
-  toolName:Type.Optional(Type.String()),toolCallId:Type.Optional(Type.String()),isError:Type.Optional(Type.Boolean()),
-  fromId:Type.Optional(Type.String()),firstKeptEntryId:Type.Optional(Type.String()),
-  touches:Type.Array(Type.Object({path:Type.String(),operation:Type.String()}))};
-const tracePreview={...traceFields,snippet:Type.String()};
-const traceHandle=Type.Object({...tracePreview,hits:Type.Array(Type.Object(tracePreview))});
-const traceDetail=Type.Object({sessionId:Type.String(),entryId:Type.Optional(Type.String()),found:Type.Boolean(),
-  parentSession:nullable(Type.String()),omittedEntries:Type.Optional(Type.Integer({minimum:0})),
-  entries:Type.Array(Type.Object({...traceFields,focused:Type.Boolean(),text:Type.String(),
-    textNextOffset:nullable(Type.Integer()),nestedCalls:Type.Optional(Type.Unknown()),nestedCallsChunk:Type.Optional(Type.String()),nestedCallsNextOffset:nullable(Type.Integer()),
-    toolCalls:Type.Optional(Type.Array(Type.Record(Type.String(),Type.Unknown()))),toolCallsChunk:Type.Optional(Type.String()),toolCallsNextOffset:nullable(Type.Integer())}))});
-const results=Type.Object({notes:Type.Array(noteHandle),traces:Type.Array(traceHandle),omitted:Type.Optional(Type.Integer({minimum:0}))});
-const updateResult=Type.Union([noteDetail,Type.Object({id,purged:Type.Literal(true)}),Type.Object({purged:Type.Integer()})]);
 const format = (data:unknown) => JSON.stringify(data) ?? 'null';
 
 export default function(pi:ExtensionAPI) {
@@ -84,17 +43,17 @@ export default function(pi:ExtensionAPI) {
     const count = notes.handoffCount();
     ctx.ui.setStatus('session-record',count ? 'handoff '+count : undefined);
   };
-  function sync(ctx:ExtensionContext) {
+  function sync(ctx:ExtensionContext, fullNotes = false) {
     try {
-      if (!current && !ctx.sessionManager.getSessionFile()) { refresh(ctx); return []; }
+      if (!current && !fullNotes && !ctx.sessionManager.getSessionFile()) { refresh(ctx); return []; }
       const {notes,traces} = store(ctx);
       if (ctx.sessionManager.getSessionFile()) traces.sync(ctx.sessionManager);
-      const broken = notes.sync();
+      const broken = notes.sync({ full: fullNotes });
       refresh(ctx);
       return broken;
     } catch (error) { warn(ctx,error); return []; }
   }
-  pi.on('session_start',(_event,ctx)=>{warned=false; sync(ctx);});
+  pi.on('session_start',(_event,ctx)=>{warned=false; sync(ctx, true);});
   pi.on('turn_end',(_event,ctx)=>{sync(ctx);});
   // Structural edits returned by other turn_end handlers are committed after the handlers return.
   pi.on('turn_start',(_event,ctx)=>syncTrace(ctx));
@@ -158,25 +117,39 @@ export default function(pi:ExtensionAPI) {
   function anchor(ctx:ExtensionContext) {
     return {sessionId:ctx.sessionManager.getSessionId(),leafEntryId:ctx.sessionManager.getLeafId()};
   }
-  tool('record_save','Explicitly persist an engineering note. Global notes must not contain identity-sensitive information.',save,noteDetail,(p,ctx)=>{
-    const result=store(ctx).notes.save(p,anchor(ctx)); refresh(ctx); return result;
+  tool('record_save','Explicitly persist an engineering note. Global scope requires interactive review and creates a shared record without local file anchors.',save,noteDetail,async(p,ctx)=>{
+    const { notes } = store(ctx);
+    if (p.scope === 'global') {
+      if (p.files?.length) throw Error('Global notes cannot anchor local files');
+      const approved = await reviewPublication(ctx, { target: 'global', sourceId: null,
+        noteKind: p.noteKind, title: p.title, tags: p.tags ?? [], body: p.body });
+      if (!approved) throw Error('Global publication cancelled; nothing written');
+    }
+    const result = notes.save(p, anchor(ctx));
+    refresh(ctx);
+    return result;
   });
   tool('record_update','Change a note lifecycle or visibility. Purge requires interactive confirmation.',update,updateResult,async(p,ctx)=>{
     if (p.action==='purge' && (!ctx.hasUI || !await ctx.ui.confirm('Permanently purge record?', 'Delete '+('id' in p?p.id:p.sessionId)+'?'))) throw Error('Purge requires human confirmation');
     const {notes,traces}=store(ctx);
-    const result='id' in p ? notes.update(p) : {purged:traces.purge(p.sessionId,p.scope)};
+    let result;
+    if ('id' in p && p.action === 'promote' && p.scope === 'global') {
+      const approved = await reviewPublication(ctx, notes.publicationPreview(p.id));
+      if (!approved) throw Error('Global publication cancelled; nothing written');
+      result = notes.publish(p.id);
+    } else result = 'id' in p ? notes.update(p) : { purged: traces.purge(p.sessionId, p.scope) };
     refresh(ctx); return result;
   });
-  pi.registerCommand('record',{description:'Search, pick up, save, edit, sync, rebuild, or inspect session records',async handler(args,ctx){
+  pi.registerCommand('record',{description:'Search, pick up, save, publish, edit, sync, rebuild, or inspect session records',async handler(args,ctx){
     if (!ctx.hasUI) return;
     try {
       const {identity,notes,traces}=store(ctx);
       const [verb,...words]=args.trim().split(/\s+/);
-      const action=verb || await ctx.ui.select('Session records',['search','pickup','save','edit','sync','stats','rebuild']);
+      const action=verb || await ctx.ui.select('Session records',['search','pickup','save','publish','edit','sync','stats','rebuild']);
       const target=words.join(' ');
       switch(action){
         case 'sync': {
-          const broken=sync(ctx);
+          const broken=sync(ctx, true);
           const dir=join(getAgentDir(),'sessions');
           const sessionDir=ctx.sessionManager.getSessionDir();
           const imported=await traces.importHistory(dir) + (sessionDir===dir ? 0 : await traces.importHistory(sessionDir));
@@ -189,7 +162,15 @@ export default function(pi:ExtensionAPI) {
           if(!noteKind) break;
           const title=await ctx.ui.input('Title'); if(!title?.trim()) break;
           const body=await ctx.ui.editor('Save note'); if(!body?.trim()) break;
-          ctx.ui.notify(format(notes.save({noteKind:noteKind as Static<typeof kind>,title,body},anchor(ctx))),'info'); refresh(ctx); break;
+          ctx.ui.notify(format(notes.save({noteKind:noteKind as Static<typeof kind>,title,body},anchor(ctx),{author:'human'})),'info'); refresh(ctx); break;
+        }
+        case 'publish': {
+          const id = target || await ctx.ui.input('Note ID to publish');
+          if (!id) break;
+          if (await reviewPublication(ctx, notes.publicationPreview(id))) {
+            ctx.ui.notify(format(notes.publish(id)), 'info');
+          }
+          break;
         }
         case 'edit': {
           const id=target || await ctx.ui.input('Note ID'); if(!id) break;
@@ -198,40 +179,31 @@ export default function(pi:ExtensionAPI) {
           if(source!==undefined && source!==initial) { notes.editSource(id,source); refresh(ctx); }
           break;
         }
-        case 'pickup':
+        case 'pickup': await pickupHandoff(ctx, notes); break;
         case 'search': {
-          const query=action==='search' ? target || await ctx.ui.input('Search session records') : undefined;
-          if(action==='search' && query===undefined) break;
-          // A pending project handoff is what the footer counts, so it is listed before the wider ones.
-          const hits=notes.search(action==='pickup'?{noteKind:'handoff',limit:30}:{query,limit:30})
-            .sort((a,b)=>(a.scope==='project'?0:1)-(b.scope==='project'?0:1));
-          const traceHits=action==='search'?traces.search({query,limit:15}):[];
-          const labels=[...hits.map((n)=>n.id+' ['+n.scope+'] '+n.title+' · '+n.freshness),...traceHits.map((t)=>t.sessionId+' '+t.entryId)];
-          if (!labels.length) { ctx.ui.notify('No matching records','info'); break; }
-          const selected=await ctx.ui.select('Session records',labels); if(!selected) break;
-          const i=labels.indexOf(selected);
-          if(i<hits.length){
-            const note=notes.read({id:hits[i].id});
-            if(!note) throw Error('Note no longer exists');
-            if(action==='pickup') {
-              let content=note.body;
-              while(content.length<Math.min(note.totalLength,64000)) {
-                const next=notes.read({id:note.id,offset:content.length});
-                if(!next?.body) break;
-                content+=next.body;
-              }
-              // A handoff anchored to files that moved or vanished is still usable, but never silently.
-              const stale=[...note.missingFiles,...note.modifiedFiles];
-              if(stale.length) ctx.ui.notify('Handoff anchor changed: '+stale.slice(0,3).join(', '),'warning');
-              ctx.ui.setEditorText(content.slice(0,64000));
-              if(note.totalLength>64000) ctx.ui.notify('Handoff clipped at 64,000 characters','warning');
-            } else await ctx.ui.editor('View note (changes discarded)',format(note));
+          const query = target || await ctx.ui.input('Search session records');
+          if (query === undefined) break;
+          const hits = notes.search({ query, limit: 30 })
+            .sort((a, b) => (a.scope === 'project' ? 0 : 1) - (b.scope === 'project' ? 0 : 1));
+          const traceHits = traces.search({ query, limit: 15 });
+          const labels = [
+            ...hits.map(note => note.id + ' [' + note.scope + '] ' + note.title + ' · ' + freshnessLabel(note.freshness)),
+            ...traceHits.map(trace => trace.sessionId + ' ' + trace.entryId),
+          ];
+          if (!labels.length) { ctx.ui.notify('No matching records', 'info'); break; }
+          const selected = await ctx.ui.select('Session records', labels);
+          if (!selected) break;
+          const index = labels.indexOf(selected);
+          if (index < hits.length) {
+            const note = notes.read({ id: hits[index].id });
+            await ctx.ui.editor('View note (changes discarded)', format(note));
           } else {
-            const {sessionId,entryId}=traceHits[i-hits.length];
-            await ctx.ui.editor('View trace (changes discarded)',format(traces.read({sessionId,entryId})));
+            const { sessionId, entryId } = traceHits[index - hits.length];
+            await ctx.ui.editor('View trace (changes discarded)', format(traces.read({ sessionId, entryId })));
           }
           break;
         }
+        default: throw Error('Unknown /record action: ' + action);
       }
     } catch(error) {warn(ctx,error);}
   }});

@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { setImmediate as yieldLoop } from 'node:timers/promises';
 import { TEXT_CAP, openIndex, resolveIdentity } from '../src/core/storage.ts';
 import { Traces } from '../src/core/traces.ts';
+import { Notes } from '../src/core/notes.ts';
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(),'session-trace-'));
@@ -255,6 +256,18 @@ test('a window with heavy per-entry evidence stays inside the model text cap', t
   assert.ok(handle.hits.every(hit=>hit.touches.length<=3&&hit.goalCount===1&&hit.touchCount===16));
 });
 
+
+test('invisible projects cannot monopolize trace candidates', t => {
+  const { a,b,traces } = fixture(t);
+  const own = [msg('own',null,'user','cache')];
+  traces.sync({getSessionFile:()=>join(a,'own.jsonl'),getSessionId:()=> 'own',getHeader:()=>({cwd:a}),
+    getEntries:()=>own,getLeafId:()=> 'own'});
+  const foreign = Array.from({length:513},(_,i)=>msg('e'+i,i?'e'+(i-1):null,'user','cache invisible '+i));
+  traces.sync({getSessionFile:()=>join(b,'foreign.jsonl'),getSessionId:()=> 'foreign',getHeader:()=>({cwd:b}),
+    getEntries:()=>foreign,getLeafId:()=> 'e512'});
+  assert.deepEqual(traces.search({query:'cache'}).map(hit=>hit.sessionId),['own']);
+});
+
 test('a focused entry with maximal evidence is trimmed, and its counts stay truthful', t => {
   const { a,traces } = fixture(t);
   const goals=Array.from({length:8},(_,i)=>'// goal: goal '+i+' '+'g'.repeat(240)).join('\n');
@@ -275,4 +288,40 @@ test('a focused entry with maximal evidence is trimmed, and its counts stay trut
   assert.equal(focused.touchCount,16);
   assert.equal(focused.text.length,4096);
   assert.equal(focused.textNextOffset,4096);
+});
+
+test('rebuilding one index keeps the state the other one owns', async t => {
+  const { a, history, identity, traces } = fixture(t);
+  const notes = new Notes(identity);
+  const session = { sessionId: 'shared', leafEntryId: 'u' };
+  traces.sync({ getSessionFile: () => join(a, 'kept.jsonl'), getSessionId: () => 'kept',
+    getHeader: () => ({ cwd: a }), getEntries: () => [msg('u', null, 'user', 'fixedToken'), msg('v', 'u', 'assistant', 'kept reply')],
+    getLeafId: () => 'v' });
+  traces.sync({ getSessionFile: () => join(a, 'gone.jsonl'), getSessionId: () => 'gone',
+    getHeader: () => ({ cwd: a }), getEntries: () => [msg('p', null, 'user', 'purgedToken')], getLeafId: () => 'p' });
+  assert.equal(traces.purge('gone'), 1);
+  writeFileSync(join(history, 'cursor.jsonl'), lines({ type: 'session', id: 'cursor', cwd: a }, msg('c', null, 'user', 'cursorToken')));
+  assert.equal(await traces.importHistory(history), 1);
+  const note = notes.save({ noteKind: 'decision', title: 'shared store', body: 'noteToken' }, session);
+  const state = () => {
+    const db = openIndex(identity.root, true);
+    try {
+      return { tails: Number(db.prepare('SELECT count(*) AS n FROM trace_tail').get()?.n),
+        purged: Number(db.prepare('SELECT count(*) AS n FROM trace_purge').get()?.n),
+        notes: Number(db.prepare('SELECT count(*) AS n FROM note_meta').get()?.n) };
+    } finally { db.close(); }
+  };
+  const before = state();
+  assert.deepEqual(before, { tails: 1, purged: 1, notes: 1 });
+  notes.rebuild();
+  // Trace rows, the import cursor and the purge tombstone are not derived from Markdown.
+  assert.deepEqual(state(), before);
+  assert.deepEqual(traces.stats(), { sessions: 2, traces: 3 });
+  assert.equal(await traces.importHistory(history), 0, 'the committed cursor still skips a finished file');
+  assert.equal(traces.read({ sessionId: 'gone' }).found, false, 'the tombstone still blocks reimport');
+  assert.deepEqual(notes.search({ query: 'noteToken' }).map(hit => hit.id), [note.id]);
+  traces.rebuild();
+  assert.deepEqual(state(), before);
+  assert.deepEqual(notes.search({ query: 'noteToken' }).map(hit => hit.id), [note.id]);
+  assert.equal(traces.search({ query: 'fixedToken' })[0].entryId, 'u');
 });

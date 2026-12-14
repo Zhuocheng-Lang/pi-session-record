@@ -57,13 +57,37 @@ export default function(pi:ExtensionAPI) {
       assert.equal(result.isError,true);
       result=await call('record_update',{id,action:'purge'},{...ctx,hasUI:true,ui:{...ctx.ui,confirm:async()=>false}});
       assert.equal(result.isError,true);
+      const globalInput={title:'Shared cache decision',body:'Review this complete body',noteKind:'decision',scope:'global',request:'global-smoke',tags:['review']};
+      result=await call('record_save',globalInput,{...ctx,hasUI:false});
+      assert.equal(result.isError,true);
+      const cancelReview={...ctx,hasUI:true,ui:{...ctx.ui,editor:async()=>undefined}};
+      result=await call('record_save',globalInput,cancelReview);
+      assert.equal(result.isError,true);
+      result=await call('record_search',{scope:'global'});
+      assert.equal(result.structuredContent.data.notes.length,0);
+      let publicationPreview='';
+      const approveReview={...ctx,hasUI:true,ui:{...ctx.ui,
+        editor:async(_title:string,initial?:string)=>{publicationPreview=initial??'';return initial;},
+        confirm:async()=>true,
+      }};
+      result=await call('record_save',globalInput,approveReview);
+      assert.equal(result.structuredContent.ok,true);
+      const sharedId=result.structuredContent.data.id;
+      assert.match(publicationPreview,/Shared cache decision/);
+      assert.match(publicationPreview,/Review this complete body/);
+      assert.match(publicationPreview,/review/);
+      result=await call('record_save',globalInput,approveReview);
+      assert.equal(result.structuredContent.data.id,sharedId);
+      assert.equal(result.structuredContent.data.provenance.approvedBy,'none');
+      result=await call('record_update',{id:sharedId,action:'purge'},approveReview);
+      assert.equal(result.structuredContent.data.purged,true);
       result=await call('record_read',{id});
       assert.equal(result.structuredContent.data.body,'The handoff body');
       result=await call('record_update',{id,action:'purge'},{...ctx,hasUI:true,ui:{...ctx.ui,confirm:async()=>true}});
       assert.equal(result.structuredContent.data.purged,true);
       const command=commands.get('record');
       assert(command);
-      let editorText='', statusText:string|undefined, viewed='', seenNotice='';
+      let editorText='', statusText:string|undefined, viewed='', seenNotice='', allowReplacement=false;
       const commandCtx={...ctx,hasUI:true,sessionManager:ctx.sessionManager,ui:{...ctx.ui,
         select:async (_title:string,options:string[])=>options[0],
         input:async()=> 'Command handoff',
@@ -72,15 +96,30 @@ export default function(pi:ExtensionAPI) {
           if(title==='Edit note Markdown') return initial!.replace('The handoff body','Edited by command');
           viewed=initial??'';
         },
+        getEditorText:()=>editorText,
         setEditorText:(text:string)=>{editorText=text;},
+        confirm:async()=>allowReplacement,
         setStatus:(_key:string,text:string|undefined)=>{statusText=text;},
         notify:(text:string)=>{seenNotice=text;},
       }};
       // Restore a fresh handoff after the confirmed purge.
       const handoff=await call('record_save',{title:'Command handoff',body:'The handoff body',noteKind:'handoff'});
       const handoffId=handoff.structuredContent.data.id;
+      result=await call('record_update',{id:handoffId,action:'promote',scope:'global'},cancelReview);
+      assert.equal(result.isError,true);
+      assert.equal((await call('record_read',{id:handoffId})).structuredContent.data.scope,'project');
+      result=await call('record_update',{id:handoffId,action:'promote',scope:'global'},approveReview);
+      assert.equal(result.structuredContent.ok,true);
+      const publishedHandoff=result.structuredContent.data.id;
+      assert.notEqual(publishedHandoff,handoffId);
+      assert.equal((await call('record_read',{id:handoffId})).structuredContent.data.scope,'project');
+      assert.equal((await call('record_read',{id:publishedHandoff})).structuredContent.data.provenance.approvedBy,'none');
       await command.handler('edit '+handoffId,commandCtx);
       assert.equal(statusText,'handoff 1');
+      editorText='keep this draft';
+      await command.handler('pickup',commandCtx);
+      assert.equal(editorText,'keep this draft');
+      allowReplacement=true;
       await command.handler('pickup',commandCtx);
       assert.equal(editorText,'Edited by command');
       await command.handler('search Command',commandCtx);
@@ -88,7 +127,7 @@ export default function(pi:ExtensionAPI) {
       await command.handler('save',commandCtx);
       assert.match(seenNotice,/Created by command/);
       await command.handler('stats',commandCtx);
-      assert.match(seenNotice,/"notes":2/);
+      assert.match(seenNotice,/"notes":3/);
       await command.handler('sync',commandCtx);
       assert.match(seenNotice,/History sync/);
       await command.handler('rebuild',commandCtx);

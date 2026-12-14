@@ -3,10 +3,13 @@
 
 import { constants, existsSync, openSync, closeSync, fstatSync, readSync, readdirSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { setImmediate as yieldLoop } from 'node:timers/promises';
 import type { DatabaseSync } from 'node:sqlite';
-import { TEXT_CAP, candidates, changeTermCounts, fit, migrateTermCounts, normalizePath, openIndex, resolveIdentity, tokenize, type Identity } from './storage.ts';
+import { normalizePath, resolveIdentity, type Identity } from '../domain/identity.ts';
+import { fit, TEXT_CAP } from '../pi/text.ts';
+import { matchingRows, queryTokens, scoreCandidate } from '../search/retrieve.ts';
+import { changeTermCounts, migrateTermCounts, openIndex } from '../storage/sqlite.ts';
 
 type Scope = 'project' | 'workspace' | 'global';
 type Params = { query?: string; scope?: Scope; touchedPath?: string; since?: string | number;
@@ -15,12 +18,7 @@ type Params = { query?: string; scope?: Scope; touchedPath?: string; since?: str
 type Manager = { getSessionFile(): string | undefined; getSessionId(): string;
   getHeader?(): { cwd?: string; parentSession?: string } | null; getEntries(): readonly unknown[]; getLeafId(): string | null | undefined };
 type Header = { id: string; cwd: string; parentSession?: string };
-type Touch = { path: string; operation: 'read' | 'write' | 'edit' };
-type Trace = { role: string; text: string; goals: string[]; touches: Touch[]; incompleteNested: boolean;
-  nestedCalls?: unknown; toolCalls?: Record<string,unknown>[]; toolCallId?: string;
-  isError?: boolean; toolName?: string; fromId?: string; firstKeptEntryId?: string };
-type Entry = { id: string; parentId: string | null; timestamp: number; target: string | null; omit: number | null;
-  body?: string; touches?: Touch[]; tokens?: ReturnType<typeof tokenize> };
+import { object, prepare, str, timestamp, type Entry, type Trace } from '../history/extract.ts';
 type Cursor = { inode: string; offset: number; mtime: number; scan_size: number; stamp: string; header: string };
 const CHUNK = 64 * 1024, BATCH = 128, K = 512, PREVIEW = 240, PAGE = 4096;
 // A focused entry returns text, nested calls, tool calls, goals and touches at once. The paged
@@ -54,72 +52,6 @@ const fts = `
 CREATE VIRTUAL TABLE IF NOT EXISTS trace_fts USING fts5(chars,grams,tokenize="unicode61 tokenchars '_'");
 `;
 
-function object(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === 'object' ? value as Record<string, unknown> : {};
-}
-function str(value: unknown): string | undefined { return typeof value === 'string' ? value : undefined; }
-function content(value: unknown): string {
-  if (typeof value === 'string') return value;
-  return Array.isArray(value) ? value.map(object).filter(block => block.type === 'text').map(block => str(block.text) ?? '').join('\n') : '';
-}
-function timestamp(value: unknown): number {
-  return typeof value === 'number' && Math.abs(value) <= 8.64e15 ? Math.trunc(value) : Date.parse(str(value) ?? '');
-}
-function prepare(raw: unknown, cwd: string): Entry | undefined {
-  const e = object(raw), id = str(e.id);
-  if (!id) return;
-  const msg = object(e.message);
-  const entry: Entry = { id, parentId: str(e.parentId) ?? null,
-    timestamp: timestamp(e.timestamp ?? msg.timestamp) || 0,
-    target: e.type === 'context_edit' ? str(e.targetId) ?? null : null,
-    omit: e.type === 'context_edit' ? Number(e.replacement === null) : null };
-  const role = e.type === 'message' ? str(msg.role) : str(e.type);
-  if (role !== 'user' && role !== 'assistant' && role !== 'toolResult' && role !== 'compaction' && role !== 'branch_summary') return entry;
-  const trace: Trace = { role, text: content(msg.content ?? e.summary), goals: [], touches: [], incompleteNested: false };
-  const touches = new Set<string>(), commands:string[] = [];
-  function call(name: unknown, args: unknown) {
-    if (name === 'bash' || name === 'shell_start') {
-      trace.incompleteNested = true;
-      const command=str(object(args).command);
-      if(command) commands.push(command);
-    }
-    const { path, code } = object(args);
-    if (name === 'codemode' && typeof code === 'string') {
-      for (const match of code.matchAll(/^[\t ]*\/\/[\t ]*goal:[\t ]*([^\r\n]+)$/gm)) trace.goals.push(match[1].trim());
-    }
-    if ((name === 'read' || name === 'write' || name === 'edit') && typeof path === 'string' && path) {
-      const normalized = normalizePath(cwd, path), key = JSON.stringify([name, normalized]);
-      if (!touches.has(key)) trace.touches.push({ operation: name, path: normalized });
-      touches.add(key);
-    }
-  }
-  if (role === 'assistant' && Array.isArray(msg.content)) {
-    const calls=msg.content.map(object).filter(block=>block.type==='toolCall');
-    if(calls.length) trace.toolCalls=calls;
-    for (const block of calls) call(block.name, block.arguments);
-  }
-  if (role === 'toolResult') {
-    trace.toolName = str(msg.toolName);
-    trace.toolCallId = str(msg.toolCallId);
-    trace.isError = msg.isError === true;
-    if (msg.toolName === 'bash') trace.incompleteNested = true;
-    if (msg.nestedCalls != null) {
-      trace.nestedCalls = msg.nestedCalls;
-      const nested = object(msg.nestedCalls);
-      trace.incompleteNested ||= nested.complete === false;
-      if (Array.isArray(nested.calls)) for (const item of nested.calls.map(object)) {
-        call(item.name, item.arguments);
-        if (item.arguments == null && typeof item.argumentsBytes === 'number' && item.argumentsBytes > 0) trace.incompleteNested = true;
-      }
-    }
-  }
-  if (role === 'branch_summary') trace.fromId = str(e.fromId);
-  if (role === 'compaction') trace.firstKeptEntryId = str(e.firstKeptEntryId);
-  entry.body = JSON.stringify(trace);
-  entry.touches = trace.touches;
-  entry.tokens = tokenize([trace.text, ...trace.goals, ...commands, ...trace.touches.map(t => relative(cwd,t.path))].join('\n'));
-  return entry;
-}
 function transaction<T>(db: DatabaseSync, run: () => T): T {
   db.exec('BEGIN IMMEDIATE');
   try { const result = run(); db.exec('COMMIT'); return result; }
@@ -300,29 +232,32 @@ export class Traces {
     if (since !== undefined && !Number.isFinite(since)) return [];
     const path = params.touchedPath === undefined ? undefined : normalizePath(this.identity.cwd,params.touchedPath);
     return this.inspect([], db => {
-      const scores = candidates(db,'trace_fts',params.query ?? '',K);
-      if (scores && !scores.size) return [];
       const filters = {
         $project: params.scope === 'workspace' ? null : this.identity.projectRoot,
         $session: params.sessionId ?? null, $entry: params.entryId ?? null, $since: since ?? null, $path: path ?? null,
       };
-      const rows = scores ? db.prepare(`SELECT e.*,s.project_root,s.parent_session
-        FROM json_each($rowids) j CROSS JOIN trace_entry e ON e.rowid=j.value
-        JOIN trace_session s USING(session_id) WHERE e.hidden=0 AND e.body IS NOT NULL
+      const predicates = `e.hidden=0 AND e.body IS NOT NULL
         AND ($project IS NULL OR s.project_root=$project) AND ($session IS NULL OR e.session_id=$session)
         AND ($entry IS NULL OR e.entry_id=$entry) AND ($since IS NULL OR e.timestamp>=$since)
-        AND ($path IS NULL OR EXISTS (SELECT 1 FROM entry_touch t WHERE t.trace_id=e.rowid AND t.path=$path))`)
-        .all({ ...filters, $rowids: JSON.stringify([...scores.keys()]) })
+        AND ($path IS NULL OR EXISTS (SELECT 1 FROM entry_touch t WHERE t.trace_id=e.rowid AND t.path=$path))`;
+      const hasQuery = Boolean(params.query?.trim());
+      const rows: Record<string, unknown>[] = hasQuery
+        ? matchingRows(db, 'trace_fts', params.query!, {
+            join: 'JOIN trace_entry e ON e.rowid=trace_fts.rowid JOIN trace_session s USING(session_id)',
+            select: 'e.*,s.project_root,s.parent_session', where: predicates, params: filters,
+          })
         : db.prepare(`SELECT e.*,s.project_root,s.parent_session FROM trace_entry e
-        JOIN trace_session s USING(session_id) WHERE e.hidden=0 AND e.body IS NOT NULL
-        AND ($project IS NULL OR s.project_root=$project) AND ($session IS NULL OR e.session_id=$session)
-        AND ($entry IS NULL OR e.entry_id=$entry) AND ($since IS NULL OR e.timestamp>=$since)
-        AND ($path IS NULL OR e.rowid IN (SELECT trace_id FROM entry_touch WHERE path=$path))
-        ORDER BY e.rowid DESC LIMIT $cap`).all({ ...filters, $cap: K });
-      const rank = (row: typeof rows[number]) => scores?.get(Number(row.rowid)) ?? 0;
+          JOIN trace_session s USING(session_id) WHERE e.hidden=0 AND e.body IS NOT NULL
+          AND ($project IS NULL OR s.project_root=$project) AND ($session IS NULL OR e.session_id=$session)
+          AND ($entry IS NULL OR e.entry_id=$entry) AND ($since IS NULL OR e.timestamp>=$since)
+          AND ($path IS NULL OR e.rowid IN (SELECT trace_id FROM entry_touch WHERE path=$path))
+          ORDER BY e.rowid DESC LIMIT $cap`).all({ ...filters, $cap: K });
+      const tokens = hasQuery ? queryTokens(params.query!) : [];
+      const rank = (row: Record<string, unknown>) => hasQuery ? scoreCandidate(row as { chars: unknown; grams: unknown }, tokens) : 0;
       rows.sort((a,b) => rank(b)-rank(a) || Number(b.active)-Number(a.active) || Number(b.timestamp)-Number(a.timestamp) || Number(b.rowid)-Number(a.rowid));
       const groups = new Map<string, ReturnType<typeof searchHandle>[]>();
-      for (const row of rows) {
+      // The cap bounds scoring output only after every visibility and field predicate has run.
+      for (const row of rows.slice(0, K)) {
         const id = String(row.session_id);
         const group = groups.get(id);
         if (group) { if (group.length < 3) group.push(searchHandle(row)); }

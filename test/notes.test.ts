@@ -11,6 +11,8 @@ import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { TEXT_CAP } from '../src/core/storage.ts';
 import { Notes } from '../src/core/notes.ts';
+import { parseNoteSource, publishNote } from '../src/storage/markdown.ts';
+import { pickupHandoff } from '../src/pi/handoff.ts';
 
 function fixture(t: TestContext) {
   const base = mkdtempSync(join(tmpdir(), 'pi-notes-'));
@@ -47,7 +49,9 @@ test('search returns compact handles; read bounds the body and verifies bytes li
   const old = statSync(path);
   writeFileSync(path, 'bbbb');
   utimesSync(path, old.atime, old.mtime);
-  assert.deepEqual(notes.search({ query: '文件索引' })[0].modifiedFiles, [path]);
+  assert.equal(notes.search({ query: '文件索引' })[0].freshness, 'unchecked');
+  assert.deepEqual(notes.search({ query: '文件索引' })[0].modifiedFiles, []);
+  assert.deepEqual(notes.read({ id: note.id }).modifiedFiles, [path]);
   unlinkSync(path);
   assert.equal(notes.read({ id: note.id }).freshness, 'missing');
 });
@@ -123,13 +127,22 @@ test('promotion widens visibility without exporting private provenance', t => {
   assert.equal(sibling.search()[0].id, n.id);
   assert.deepEqual(outsider.search(), []);
   assert.throws(() => notes.update({ id: n.id, action: 'promote', scope: 'project' }));
-  notes.update({ id: n.id, action: 'promote', scope: 'global' });
-  assert.deepEqual(outsider.search().map(row => row.id), [n.id]);
-  const read = outsider.read({ id: n.id });
+  assert.throws(() => notes.update({ id: n.id, action: 'promote', scope: 'global' }), /reviewed publish/);
+  const shared = notes.publish(n.id);
+  assert.notEqual(shared.id, n.id);
+  assert.equal(notes.publish(n.id).id, shared.id);
+  assert.deepEqual(outsider.search().map(row => row.id), [shared.id]);
+  const read = outsider.read({ id: shared.id });
   assert.equal(read.anchor.cwd, null);
   assert.equal(read.anchor.sessionId, null);
+  assert.deepEqual(read.files, []);
+  assert.deepEqual(read.supersedes, []);
+  assert.equal(notes.read({ id: n.id }).scope, 'workspace');
   assert.equal(notes.save({ request: 'repeat' }, session).id, n.id);
-  assert.notEqual(outsider.save({ ...input, request: 'repeat' }, session).id, n.id);
+  assert.notEqual(outsider.save({ ...input, request: 'repeat' }, session).id, shared.id);
+  notes.update({ id: shared.id, action: 'purge' });
+  assert.equal(notes.read({ id: n.id }).body, input.body);
+  assert.throws(() => outsider.read({ id: shared.id }));
   const prior = notes.save(input, session);
   const successor = notes.save({ ...input, supersedes: prior.id }, session);
   notes.update({ id: prior.id, action: 'promote', scope: 'workspace' });
@@ -242,6 +255,156 @@ test('a same-size edit is reindexed even when the file system reports no change'
   assert.deepEqual(notes.search({ query: 'alpha' }), []);
 });
 
+
+test('handoff pages exactly cover the footer count across lifecycle changes', t => {
+  const { notes } = fixture(t);
+  const ids = Array.from({ length: 31 }, (_, i) =>
+    notes.save({ ...input, noteKind: 'handoff', title: 'handoff ' + i, body: 'next ' + i }, session).id);
+  assert.equal(notes.handoffCount(), 31);
+  const first = notes.handoffs({ limit: 30 });
+  const second = notes.handoffs({ offset: first.nextOffset!, limit: 30 });
+  assert.equal(first.notes.length, 30);
+  assert.equal(first.nextOffset, 30);
+  assert.equal(second.notes.length, 1);
+  assert.equal(second.nextOffset, null);
+  assert.deepEqual(new Set([...first.notes, ...second.notes].map(note => note.id)), new Set(ids));
+  notes.update({ id: ids[0], action: 'resolve' });
+  assert.equal(notes.handoffCount(), 30);
+  assert.equal(notes.handoffs({ limit: 30 }).total, 30);
+  notes.update({ id: ids[0], action: 'reopen' });
+  assert.equal(notes.handoffCount(), 31);
+  assert.equal(notes.handoffs({ limit: 30 }).total, 31);
+});
+
+test('invisible notes cannot change or exhaust another project\'s query candidates', t => {
+  const { notes, make } = fixture(t);
+  const other = make('school', 'two').notes;
+  const first = notes.save({ ...input, noteKind: 'handoff', title: 'cache', body: 'task' }, session);
+  const second = notes.save({ ...input, noteKind: 'handoff', title: 'cache', body: 'task' }, session);
+  const before = notes.search({ query: 'cache zebra' }).map(note => note.id);
+  assert.deepEqual(new Set(before), new Set([first.id, second.id]));
+  other.save({ ...input, title: 'zebra', body: 'task' }, session);
+  const after = notes.search({ query: 'cache zebra' });
+  assert.deepEqual(new Set(after.map(note => note.id)), new Set([first.id, second.id]));
+  assert.deepEqual(new Set(notes.search({ query: 'zebra cache' }).map(note => note.id)), new Set(after.map(note => note.id)));
+  for (let i = 0; i < 30; i++) other.save({ ...input, noteKind: 'handoff', scope: 'workspace', title: 'team' + i, body: 'task' }, session);
+  assert.equal(notes.handoffCount(), 2);
+  assert.deepEqual(new Set(notes.handoffs().notes.map(note => note.id)), new Set([first.id, second.id]));
+
+  // More than the old 500-row pre-filter limit now belongs to an invisible project.
+  for (let i = 0; i < 501; i++) {
+    other.save({ ...input, title: 'cache', body: 'invisible ' + i }, session);
+  }
+  assert.deepEqual(new Set(notes.search({ query: 'cache', limit: 100 }).map(note => note.id)), new Set([first.id, second.id]));
+});
+
+
+test('authorship and approval stay distinct across reads, rebuilds, and publication', t => {
+  const { notes, cwd, root } = fixture(t);
+  const agent = notes.save({ ...input, noteKind: 'decision' }, session);
+  assert.equal(agent.provenance.author, 'agent');
+  assert.equal(agent.provenance.approvedBy, 'none');
+  assert.deepEqual(agent.provenance.evidence, [{ sessionId: 's1', entryId: 'e1' }]);
+  assert.equal(notes.search({ id: agent.id })[0].freshness, 'unchecked');
+  const shared = notes.publish(agent.id);
+  assert.equal(shared.provenance.approvedBy, 'none');
+  assert.deepEqual(shared.provenance.evidence, []);
+  notes.rebuild();
+  assert.equal(notes.read({ id: agent.id }).provenance.approvedBy, 'none');
+  const human = notes.save(input, session, { author: 'human' });
+  assert.equal(human.provenance.author, 'human');
+  assert.equal(human.provenance.approvedBy, 'human');
+
+  // A pre-provenance Markdown record remains readable with unknown authorship.
+  const legacy = { id: 'rec_00000001', noteKind: 'decision', title: 'legacy', files: [], tags: [],
+    scope: 'project', status: 'active', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+    supersedes: [], anchor: { sessionId: null, leafEntryId: null, cwd: null, projectRoot: cwd,
+      vcs: null, fileStamps: [] } };
+  writeFileSync(join(root, 'notes', legacy.id + '.md'), '---\n' + JSON.stringify(legacy) + '\n---\n\nold');
+  notes.sync();
+  assert.equal(notes.read({ id: legacy.id }).provenance.author, 'unknown');
+  assert.equal(notes.read({ id: legacy.id }).provenance.approvedBy, 'unknown');
+});
+
+test('duplicate and self supersession are broken files, not transaction-wide failures', t => {
+  const { notes, root } = fixture(t);
+  const previous = notes.save(input, session);
+  const good = notes.save({ ...input, title: 'good' }, session);
+  const goodSource = readFileSync(join(root, 'notes', good.id + '.md'), 'utf8');
+  const duplicate = goodSource.replaceAll(good.id, 'rec_00000002')
+    .replace('"supersedes":[]', '"supersedes":["' + previous.id + '","' + previous.id + '"]');
+  const self = goodSource.replaceAll(good.id, 'rec_00000003')
+    .replace('"supersedes":[]', '"supersedes":["rec_00000003"]');
+  writeFileSync(join(root, 'notes', 'rec_00000002.md'), duplicate);
+  writeFileSync(join(root, 'notes', 'rec_00000003.md'), self);
+  writeFileSync(join(root, 'notes', 'rec_00000004.md'), goodSource.replaceAll(good.id, 'rec_00000004').replace('good', 'external'));
+  writeFileSync(join(root, 'notes', 'rec_00000006.md'), goodSource.replaceAll(good.id, 'rec_00000006')
+    .replace('"supersedes":[]', '"supersedes":["rec_00000007"]'));
+  writeFileSync(join(root, 'notes', 'rec_00000007.md'), goodSource.replaceAll(good.id, 'rec_00000007')
+    .replace('"supersedes":[]', '"supersedes":["rec_00000006"]'));
+  writeFileSync(join(root, 'notes', 'rec_00000008.md'), goodSource.replaceAll(good.id, 'rec_00000008')
+    .replace('"supersedes":[]', '"supersedes":["rec_ffffffff"]'));
+  const broken = notes.sync();
+  assert.deepEqual(new Set(broken.map(row => row.id)), new Set([
+    'rec_00000002', 'rec_00000003', 'rec_00000006', 'rec_00000007', 'rec_00000008',
+  ]));
+  assert.equal(notes.read({ id: 'rec_00000004' }).title, 'external');
+  assert.equal(notes.read({ id: 'rec_00000008' }).id, 'rec_00000008');
+  assert.deepEqual(notes.search({ id: 'rec_00000008', status: 'all' }), []);
+  assert.equal(notes.read({ id: previous.id }).status, 'active');
+  assert.deepEqual(notes.search({ query: 'external' }).map(note => note.id), ['rec_00000004']);
+  const before = notes.search({ status: 'all', limit: 100 }).map(note => note.id).sort();
+  notes.rebuild();
+  assert.deepEqual(notes.search({ status: 'all', limit: 100 }).map(note => note.id).sort(), before);
+});
+
+test('routine sync does no directory or hash work; search defers hashing to detail reads', t => {
+  const { notes, cwd } = fixture(t);
+  writeFileSync(join(cwd, 'anchor.ts'), 'anchor');
+  const saved = notes.save({ ...input, files: ['anchor.ts'] }, session);
+  notes.resetMetrics();
+  assert.deepEqual(notes.sync({ full: false }), []);
+  assert.deepEqual(notes.metrics(), { directoryEntries: 0, fileStats: 0, hashedBytes: 0,
+    writeTransactions: 0, writeTransactionMs: 0 });
+  notes.search({ id: saved.id });
+  assert.equal(notes.metrics().hashedBytes, 0);
+  notes.read({ id: saved.id });
+  assert.equal(notes.metrics().hashedBytes, Buffer.byteLength('anchor'));
+  notes.resetMetrics();
+  notes.save({ ...input, title: 'incremental' }, session);
+  assert.equal(notes.metrics().directoryEntries, 0);
+  assert.equal(notes.metrics().writeTransactions, 1);
+  assert.ok(notes.metrics().writeTransactionMs >= 0);
+});
+
+test('a rename before index commit is recovered identically by sync and rebuild', t => {
+  const { notes, root } = fixture(t);
+  const saved = notes.save({ ...input, title: 'committed' }, session);
+  const original = readFileSync(join(root, 'notes', saved.id + '.md'), 'utf8');
+  const recoveredId = 'rec_00000005';
+  const recovered = parseNoteSource(original.replaceAll(saved.id, recoveredId).replace('committed', 'after_rename'), recoveredId);
+  publishNote(root, recovered);
+  // The Markdown is authoritative immediately; the derived search index is intentionally stale.
+  assert.equal(notes.read({ id: recoveredId }).body, recovered.body);
+  assert.deepEqual(notes.search({ query: 'after_rename' }), []);
+  assert.deepEqual(notes.sync(), []);
+  const incremental = notes.search({ status: 'all', limit: 100 }).map(note => note.id).sort();
+  assert.deepEqual(notes.search({ query: 'after_rename' }).map(note => note.id), [recoveredId]);
+  notes.rebuild();
+  assert.deepEqual(notes.search({ status: 'all', limit: 100 }).map(note => note.id).sort(), incremental);
+  assert.deepEqual(notes.search({ query: 'after_rename' }).map(note => note.id), [recoveredId]);
+});
+
+test('a same ID in local and global stores is reported instead of silently choosing one', t => {
+  const { notes, root, global } = fixture(t);
+  const original = notes.save(input, session);
+  const shared = notes.publish(original.id);
+  const source = readFileSync(join(global, 'notes', shared.id + '.md'), 'utf8');
+  writeFileSync(join(root, 'notes', shared.id + '.md'), source);
+  assert.throws(() => notes.read({ id: shared.id }), /Conflicting note id/);
+  assert.deepEqual(notes.stats().conflicts, [shared.id]);
+});
+
 test('a long anchor shrinks the body slice instead of overflowing the text cap', t => {
   const { notes } = fixture(t);
   const files = Array.from({ length: 8 }, (_, i) => join('a'.repeat(50), 'b'.repeat(50), 'file-' + i + '.ts'));
@@ -263,4 +426,82 @@ test('a long anchor shrinks the body slice instead of overflowing the text cap',
   assert.equal(typeof detail.body, 'string');
   assert.equal(detail.anchor.fileStamps.length, 32);
   assert.equal(detail.totalLength, input.body.length);
+});
+
+test('pickup reaches every wider scope even when newer project handoffs fill the page', async t => {
+  const { notes, cwd, root } = fixture(t);
+  const session = { sessionId: 'pickup' };
+  notes.save({ ...input, noteKind: 'handoff', scope: 'global', title: 'older shared handoff' }, session);
+  const seed = (dir: string, id: string, scope: 'project' | 'workspace', createdAt: string, title: string) =>
+    publishNote(dir, { id, noteKind: 'handoff', title, body: 'body', files: [], tags: [], scope, status: 'active',
+      createdAt, updatedAt: createdAt, supersedes: [],
+      anchor: { sessionId: null, leafEntryId: null, cwd: null, projectRoot: scope === 'project' ? cwd : null,
+        vcs: null, fileStamps: [] } });
+  // Newer project handoffs than any one mixed-scope page can hold, plus 31 workspace handoffs.
+  const start = Date.parse('2027-01-01T00:00:00.000Z');
+  for (let i = 0; i < 120; i++) seed(root, 'rec_10' + i.toString(16).padStart(6, '0'), 'project', new Date(start + i).toISOString(), 'project ' + i);
+  for (let i = 0; i < 31; i++) seed(root, 'rec_20' + i.toString(16).padStart(6, '0'), 'workspace', new Date(start - i).toISOString(), 'team ' + i);
+  notes.sync();
+  const wider = [...notes.search({ noteKind: 'handoff', scope: 'workspace', limit: 100 }),
+    ...notes.search({ noteKind: 'handoff', scope: 'global', limit: 100 })].map(note => note.id);
+  assert.equal(wider.length, 32);
+
+  const menus: { title: string; options: string[] }[] = [], seen: string[] = [];
+  const ctx = { hasUI: true, ui: {
+    select: async (title: string, options: string[]) => {
+      menus.push({ title, options });
+      if (!title.startsWith('Workspace')) return options[options.length - 1];
+      for (const option of options) if (/^rec_[a-f0-9]{8} /.test(option)) seen.push(option.slice(0, 12));
+      return options.find(option => option.startsWith('More '));
+    },
+    notify: () => {}, confirm: async () => true, getEditorText: () => '', setEditorText: () => {},
+  } };
+  await pickupHandoff(ctx as never, notes);
+  assert.equal(menus[0].title, 'Project handoffs (1-30 of 120)');
+  // Each wider scope is selected inside its own page, then paged: 32 entries become 30 + 2.
+  assert.deepEqual(menus.slice(1).map(menu => menu.title), [
+    'Workspace and global handoffs (1-30 of 32)', 'Workspace and global handoffs (31-32 of 32)',
+  ]);
+  assert.deepEqual(new Set(seen), new Set(wider));
+});
+
+test('a refused relation is reported by stats and repaired through the editor', t => {
+  const { notes, root } = fixture(t);
+  const previous = notes.save({ ...input, title: 'previous' }, session);
+  const successor = notes.save({ ...input, title: 'successor', supersedes: previous.id }, session);
+  rmSync(join(root, 'notes', previous.id + '.md'));
+  assert.deepEqual(notes.sync(), []);
+  assert.equal(notes.search({ query: 'previous' }).length, 0, 'the deleted file is gone from the index');
+  // The successor stays readable and stays counted, because the only invalid predecessor is now absent.
+  assert.equal(notes.read({ id: successor.id }).id, successor.id);
+
+  // Editing it is what turns the dangling reference into an index refusal: it must not be silent.
+  assert.throws(() => notes.editSource(successor.id, notes.editSource(successor.id).replace('successor', 'renamed')),
+    /Cannot index note .*missing predecessor/);
+  assert.throws(() => notes.update({ id: successor.id, action: 'resolve' }), /Cannot index note .*missing predecessor/);
+  assert.equal(notes.editSource(successor.id).includes('"title":"successor"'), true, 'a refused edit writes nothing');
+
+  // Removing the dead predecessor is the repair, and it is the only header field an edit may change.
+  notes.editSource(successor.id, notes.editSource(successor.id).replace('"supersedes":["' + previous.id + '"]', '"supersedes":[]'));
+  assert.deepEqual(notes.search({ query: 'successor' }).map(note => note.id), [successor.id]);
+  notes.update({ id: successor.id, action: 'resolve' });
+  assert.equal(notes.read({ id: successor.id }).status, 'resolved');
+  assert.throws(() => notes.editSource(successor.id, notes.editSource(successor.id).replace('"scope":"project"', '"scope":"workspace"')));
+
+  // A cycle is reported by stats with the reason sync uses, and does not change what the note reads as.
+  const good = notes.save(input, session);
+  const source = readFileSync(join(root, 'notes', good.id + '.md'), 'utf8');
+  for (const [id, target] of [['rec_0000000a', 'rec_0000000b'], ['rec_0000000b', 'rec_0000000a']] as const) {
+    writeFileSync(join(root, 'notes', id + '.md'),
+      source.replaceAll(good.id, id).replace('"supersedes":[]', '"supersedes":["' + target + '"]'));
+  }
+  assert.deepEqual(new Set(notes.sync().map(row => row.id)), new Set(['rec_0000000a', 'rec_0000000b']));
+  assert.deepEqual(notes.stats().broken.map(row => row.id).sort(), ['rec_0000000a', 'rec_0000000b']);
+  assert.match(notes.stats().broken[0].reason, /supersession cycle at rec_0000000[ab]/);
+  assert.equal(notes.search({ status: 'all', limit: 100 }).some(note => note.id === 'rec_0000000a'), false);
+  // The count matches search: a refused note is reported, never counted as an ordinary one.
+  assert.equal(notes.stats().notes, notes.search({ status: 'all', limit: 100 }).length);
+  notes.editSource('rec_0000000a', readFileSync(join(root, 'notes', 'rec_0000000a.md'), 'utf8').replace('"supersedes":["rec_0000000b"]', '"supersedes":[]'));
+  assert.deepEqual(notes.search({ id: 'rec_0000000a', status: 'all' }).map(note => note.id), ['rec_0000000a']);
+  assert.deepEqual(notes.stats().broken.map(row => row.id), []);
 });

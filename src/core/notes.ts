@@ -2,238 +2,66 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { createHash, randomBytes } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
-import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { TEXT_CAP, candidates, changeTermCounts, migrateTermCounts, normalizePath, openIndex, tokenize, type Identity } from './storage.ts';
+import { normalizePath, type Identity } from '../domain/identity.ts';
+import {
+  kinds, scopes,
+  emptyNoteMetrics,
+  type Broken, type Meta, type Note, type NoteParams as Params, type Scope, type Session,
+} from '../domain/note.ts';
+import { freshness, stamp, uncheckedFreshness } from '../knowledge/freshness.ts';
+import { provenance, revision, unknownProvenance } from '../knowledge/provenance.ts';
+import { TEXT_CAP } from '../pi/text.ts';
+import { matchingRows, queryTokens, scoreCandidate } from '../search/retrieve.ts';
+import {
+  CorruptNote, flushDirectory, metadata, noteIds, notePath, noteSource as source,
+  parseNoteSource as parseSource, publishNote as publish, readNoteFile as readFile, scanNoteFile as scanFile,
+} from '../storage/markdown.ts';
+import { apply, collect, collectTouched, schema, type Pending } from '../storage/reconciliation.ts';
+import { openIndex } from '../storage/sqlite.ts';
 
-const kinds = ['decision', 'gotcha', 'reference', 'handoff'] as const;
-const scopes = ['project', 'workspace', 'global'] as const;
-const statuses = ['active', 'resolved', 'archived', 'superseded'] as const;
-type Scope = typeof scopes[number];
-type Status = typeof statuses[number];
-type Session = { sessionId: string; leafEntryId?: string | null };
-type Stamp = { path: string; size: number | null; mtimeMs: number | null; sha256Prefix: string | null };
-type Meta = {
-  id: string; noteKind: typeof kinds[number]; title: string; files: string[]; tags: string[];
-  scope: Scope; status: Status; createdAt: string; updatedAt: string; supersedes: string[];
-  requestKey?: string;
-  anchor: { sessionId: string | null; leafEntryId: string | null; cwd: string | null;
-    projectRoot: string | null; vcs: { kind: 'jj' | 'git'; revision: string } | null; fileStamps: Stamp[] };
-};
-type Note = Meta & { body: string };
-type Params = { id?: string; query?: string; noteKind?: string; title?: string; body?: string;
-  files?: string[]; tags?: string[]; scope?: string; status?: string; touchedPath?: string;
-  since?: string | number; request?: string; supersedes?: string | string[]; action?: string;
-  limit?: number; offset?: number; length?: number };
-const idPattern = /^rec_[a-f0-9]{8}$/;
-const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
-type Broken = { id: string; reason: string };
-/** A note file that no longer parses. One broken file must not fail the rest of its store. */
-class CorruptNote extends Error {
-  readonly id: string;
-  constructor(id: string, reason: string) { super('Invalid note source: ' + reason); this.name = 'CorruptNote'; this.id = id; }
-}
+const projectHandoffCountSql = `SELECT count(*) AS n FROM note_meta
+  WHERE json_extract(meta,'$.scope')='project' AND json_extract(meta,'$.noteKind')='handoff'
+    AND json_extract(meta,'$.status')='active' AND json_extract(meta,'$.anchor.projectRoot')=?
+    AND NOT EXISTS(SELECT 1 FROM note_link WHERE previous=note_meta.id)`;
+const projectHandoffPageSql = `SELECT id,meta FROM note_meta
+  WHERE json_extract(meta,'$.scope')='project' AND json_extract(meta,'$.noteKind')='handoff'
+    AND json_extract(meta,'$.status')='active' AND json_extract(meta,'$.anchor.projectRoot')=?
+    AND NOT EXISTS(SELECT 1 FROM note_link WHERE previous=note_meta.id)
+  ORDER BY json_extract(meta,'$.createdAt') DESC,id LIMIT ? OFFSET ?`;
+
 const digest = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 const nonnegative = (n: number | undefined, fallback: number) => Number.isSafeInteger(n) && n! >= 0 ? n! : fallback;
-const file = (dir: string, id: string) => join(dir, 'notes', id + '.md');
-const metadata = ({ body: _body, ...meta }: Note) => meta;
-
-function stamp(path: string): Stamp {
-  try {
-    const s = statSync(path);
-    if (!s.isFile()) return { path, size: null, mtimeMs: null, sha256Prefix: null };
-    return { path, size: s.size, mtimeMs: s.mtimeMs, sha256Prefix: digest(readFileSync(path)).slice(0, 16) };
-  } catch (error) {
-    if (!missing(error)) throw error;
-    return { path, size: null, mtimeMs: null, sha256Prefix: null };
-  }
-}
-
-function freshness(meta: Meta) {
-  const modifiedFiles: string[] = [], missingFiles: string[] = [];
-  for (const before of meta.anchor.fileStamps) {
-    const now = stamp(before.path);
-    if (now.sha256Prefix === null) missingFiles.push(before.path);
-    else if (now.sha256Prefix !== before.sha256Prefix) modifiedFiles.push(before.path);
-  }
-  return { freshness: missingFiles.length ? 'missing' : modifiedFiles.length ? 'modified' :
-    meta.anchor.fileStamps.length ? 'verified' : 'unanchored', modifiedFiles, missingFiles };
-}
-
-function revision(root: string): Meta['anchor']['vcs'] {
-  for (const [kind, args] of [['jj', ['log', '-r', '@', '--no-graph', '-T', 'commit_id']], ['git', ['rev-parse', 'HEAD']]] as const) {
-    if (!existsSync(join(root, '.' + kind))) continue;
-    try {
-      return { kind, revision: execFileSync(kind, [...args], { cwd: root, encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }).trim() };
-    } catch { /* A missing executable or unborn repository has no revision. */ }
-  }
-  return null;
-}
-
-/** Validate a header before it reaches an index or a tool result: a closed field outside its set is a broken file. */
-function isNote(meta: Partial<Meta>): meta is Meta {
-  const strings = (value: unknown) => Array.isArray(value) && value.every(item => typeof item === 'string');
-  const anchor = meta.anchor as {fileStamps?: unknown} | null | undefined;
-  return kinds.includes(meta.noteKind as Meta['noteKind']) && scopes.includes(meta.scope as Scope) &&
-    statuses.includes(meta.status as Status) && typeof meta.title === 'string' &&
-    typeof meta.createdAt === 'string' && typeof meta.updatedAt === 'string' &&
-    strings(meta.files) && strings(meta.tags) && strings(meta.supersedes) &&
-    typeof anchor === 'object' && anchor !== null && Array.isArray(anchor.fileStamps) &&
-    anchor.fileStamps.every((stamp: {path?: unknown} | null) => typeof stamp?.path === 'string');
-}
-
-function parseSource(contents: string, id: string): Note {
-  const header = /^---\r?\n([^\r\n]+)\r?\n---\r?\n\r?\n/.exec(contents);
-  if (!header) throw Error('Invalid note metadata: ' + id);
-  const meta = JSON.parse(header[1]) as Partial<Meta> | null;
-  if (meta?.id !== id) throw Error('Note id does not match filename: ' + id);
-  if (!isNote(meta)) throw Error('Invalid note metadata: ' + id);
-  return { ...meta, body: contents.slice(header[0].length) };
-}
-
-function source(note: Note) {
-  return '---\n' + JSON.stringify(metadata(note)) + '\n---\n\n' + note.body;
-}
-
-function readFile(dir: string, id: string): Note | undefined {
-  if (!idPattern.test(id)) throw Error('Invalid note id');
-  const path = file(dir, id);
-  try { if (!lstatSync(join(dir, 'notes')).isDirectory()) throw Error('Invalid notes directory'); }
-  catch (error) { if (missing(error)) return undefined; throw error; }
-  try { if (!lstatSync(path).isFile()) throw new CorruptNote(id, path + ' (not a regular file)'); }
-  catch (error) { if (missing(error)) return undefined; throw error; }
-  let contents: string;
-  try { contents = readFileSync(path, 'utf8'); }
-  catch (error) { if (missing(error)) return undefined; throw error; }
-  try { return parseSource(contents, id); }
-  catch (error) { throw new CorruptNote(id, path + ' (' + (error instanceof Error ? error.message : String(error)) + ')'); }
-}
-
-/** Read one note while scanning a whole store: a broken file is reported by `stats()` instead of failing the scan. */
-function scanFile(dir: string, id: string): Note | undefined {
-  try { return readFile(dir, id); }
-  catch (error) { if (error instanceof CorruptNote) return undefined; throw error; }
-}
-
-function flushDirectory(dir: string) {
-  const fd = openSync(dir, 'r');
-  try { fsyncSync(fd); } finally { closeSync(fd); }
-}
-
-function publish(dir: string, note: Note) {
-  const folder = join(dir, 'notes');
-  mkdirSync(folder, { recursive: true, mode: 0o700 });
-  if (!lstatSync(folder).isDirectory()) throw Error('Invalid notes directory');
-  const temp = join(folder, '.tmp-' + randomBytes(12).toString('hex'));
-  const fd = openSync(temp, 'wx', 0o600);
-  try {
-    try {
-      writeFileSync(fd, source(note));
-      fsyncSync(fd);
-    } finally { closeSync(fd); }
-    renameSync(temp, file(dir, note.id));
-    flushDirectory(folder);
-  } finally { if (existsSync(temp)) unlinkSync(temp); }
-}
-
-function schema(db: DatabaseSync) {
-  db.exec(`CREATE TABLE IF NOT EXISTS note_meta (
-    rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, mtime REAL NOT NULL, size INTEGER NOT NULL, meta TEXT NOT NULL);
-    CREATE VIRTUAL TABLE IF NOT EXISTS note_fts USING fts5(chars, grams, tokenize="unicode61 tokenchars '_'");
-    CREATE TABLE IF NOT EXISTS note_link (previous TEXT, successor TEXT, PRIMARY KEY(previous,successor)) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS note_link_successor ON note_link(successor);
-    CREATE INDEX IF NOT EXISTS note_meta_recent ON note_meta(json_extract(meta,'$.createdAt') DESC,id);
-    CREATE INDEX IF NOT EXISTS note_meta_project_handoff ON note_meta(json_extract(meta,'$.anchor.projectRoot'))
-      WHERE json_extract(meta,'$.scope')='project' AND json_extract(meta,'$.noteKind')='handoff'
-      AND json_extract(meta,'$.status')='active';`);
-  migrateTermCounts(db, 'note_fts');
-}
-
-function ids(dir: string) {
-  const folder = join(dir, 'notes');
-  if (!existsSync(folder)) return [];
-  if (!lstatSync(folder).isDirectory()) throw Error('Invalid notes directory');
-  return readdirSync(folder, { withFileTypes: true }).filter(e => e.isFile())
-    .map(e => e.name.endsWith('.md') ? e.name.slice(0, -3) : '').filter(id => idPattern.test(id)).sort();
-}
-
-type Pending = { removed: {id:string; rowid:number}[]; upserts: {
-  id:string; mtimeMs:number; size:number; note:Note; terms:ReturnType<typeof tokenize>;
-}[]; invalid: Record<string,string> };
-
-// `force` holds the ids this process just published: their bytes are reindexed even when
-// `(mtime, size)` happens to match the previous row.
-function collect(db: DatabaseSync, dir: string, rebuild = false, force?: ReadonlySet<string>): Pending {
-  const hasMeta = db.prepare("SELECT 1 FROM sqlite_master WHERE name='note_meta'").get();
-  const known = new Map((rebuild || !hasMeta ? [] : db.prepare('SELECT rowid,id,mtime,size FROM note_meta').all())
-    .map(row => [String(row.id), row]));
-  const removed:Pending['removed'] = [], upserts:Pending['upserts'] = [], invalid:Pending['invalid'] = {};
-  for (const id of ids(dir)) {
-    const old = known.get(id);
-    try {
-      const {mtimeMs,size} = statSync(file(dir,id));
-      if (!force?.has(id) && old?.mtime === mtimeMs && old.size === size) {known.delete(id); continue;}
-      const note = readFile(dir,id);
-      if (!note) continue;
-      known.delete(id);
-      upserts.push({id,mtimeMs,size,note,terms:tokenize([note.title,note.body,...note.tags,...note.files].join(' '))});
-    } catch(error) {
-      if (missing(error)) continue;
-      // A file that no longer parses keeps its place on disk and loses its index row.
-      if (error instanceof CorruptNote) { invalid[error.id] = error.message; continue; }
-      throw error;
-    }
-  }
-  for (const row of known.values()) removed.push({id:String(row.id),rowid:Number(row.rowid)});
-  return {removed,upserts,invalid};
-}
-
-function apply(db:DatabaseSync, pending:Pending, rebuild = false) {
-  if (rebuild) {
-    db.exec('DROP TABLE IF EXISTS note_fts; DROP TABLE IF EXISTS note_fts_terms; DELETE FROM note_meta; DELETE FROM note_link;');
-    schema(db);
-  }
-  const getTokens = db.prepare('SELECT chars,grams FROM note_fts WHERE rowid=?');
-  const deleteFts = db.prepare('DELETE FROM note_fts WHERE rowid=?');
-  const deleteLinks = db.prepare('DELETE FROM note_link WHERE successor=?');
-  const addLink = db.prepare('INSERT INTO note_link(previous,successor) VALUES(?,?)');
-  const deleteMeta = db.prepare('DELETE FROM note_meta WHERE rowid=?');
-  const upsertMeta = db.prepare(`INSERT INTO note_meta(id,mtime,size,meta) VALUES(?,?,?,?)
-    ON CONFLICT(id) DO UPDATE SET mtime=excluded.mtime,size=excluded.size,meta=excluded.meta RETURNING rowid`);
-  const insertFts = db.prepare('INSERT INTO note_fts(rowid,chars,grams) VALUES(?,?,?)');
-  const clear = (rowid: number | bigint, id: string) => {
-    const terms = getTokens.get(rowid);
-    if (terms) changeTermCounts(db, 'note_fts', { chars: String(terms.chars), grams: String(terms.grams) }, -1);
-    deleteFts.run(rowid);
-    deleteLinks.run(id);
-  };
-  for (const {id,rowid} of pending.removed) { clear(rowid,id); deleteMeta.run(rowid); }
-  for (const {id,mtimeMs,size,note,terms} of pending.upserts) {
-    const rowid = Number(upsertMeta.get(id,mtimeMs,size,JSON.stringify(metadata(note)))!.rowid);
-    clear(rowid,id);
-    insertFts.run(rowid,terms.chars,terms.grams);
-    changeTermCounts(db,'note_fts',terms,1);
-    for (const previous of note.supersedes) addLink.run(previous,id);
-  }
-}
+const file = notePath;
+const ids = noteIds;
 
 export class Notes {
   private identity: Identity;
-  private readonly touched = new Set<string>();
+  private readonly touched = new Map<string, Set<string>>();
+  private readonly counters = emptyNoteMetrics();
   constructor(identity: Identity) { this.identity = identity; }
+
+  metrics() { return { ...this.counters }; }
+  resetMetrics() { Object.assign(this.counters, emptyNoteMetrics()); }
+  private touchedIn(dir: string) {
+    let ids = this.touched.get(dir);
+    if (!ids) { ids = new Set<string>(); this.touched.set(dir, ids); }
+    return ids;
+  }
 
   private stores() { return [this.identity.global, this.identity.root]; }
 
   /** Publish a note and remember its id, so this transaction reindexes it without trusting `(mtime, size)`. */
-  private emit(dir: string, note: Note) { this.touched.add(note.id); publish(dir, note); }
+  private emit(dir: string, note: Note) { this.touchedIn(dir).add(note.id); publish(dir, note); }
 
-  // Both stores are locked in one order, including when a request replays after promotion.
+  // Stores are locked in caller order. Global publication is deliberately a one-store operation.
   // Markdown is authoritative if a process dies before committing the derived index.
   private write<T>(fn: () => T, rebuild = false, dirs = this.stores()): T {
     const connections: { db: DatabaseSync; dir: string }[] = [];
     try {
+      const started = performance.now();
       for (const dir of dirs) {
         const db = openIndex(dir);
         connections.push({ dir, db });
@@ -241,8 +69,14 @@ export class Notes {
         schema(db);
       }
       const result = fn();
-      for (const { db, dir } of connections) apply(db, collect(db,dir,rebuild,this.touched), rebuild);
+      for (const { db, dir } of connections) {
+        const pending = rebuild ? collect(db, dir, true, undefined, this.counters) :
+          collectTouched(db, dir, this.touched.get(dir) ?? new Set(), this.counters);
+        apply(db, pending, rebuild);
+      }
       for (const { db } of connections) db.exec('COMMIT');
+      this.counters.writeTransactions++;
+      this.counters.writeTransactionMs += performance.now() - started;
       return result;
     } finally {
       this.touched.clear();
@@ -256,34 +90,71 @@ export class Notes {
   }
 
   private locate(id: string) {
+    const found: { dir: string; note: Note }[] = [];
     for (const dir of this.stores()) {
       const note = readFile(dir, id);
-      if (note) return this.visible(note, dir) ? { dir, note } : undefined;
+      if (note) found.push({ dir, note });
     }
+    if (found.length > 1) throw Error('Conflicting note id in local and global stores: ' + id);
+    if (found.length && this.visible(found[0].note, found[0].dir)) return found[0];
   }
 
-  // Markdown is authoritative, so supersession links come from disk rather than from the derived index.
+  // Explicit writes reconcile links before returning; /record sync compensates for external edits.
   private successors(dir: string, id: string): string[] {
-    return ids(dir).filter(other => scanFile(dir, other)?.supersedes.includes(id));
+    if (existsSync(join(dir, 'index.sqlite'))) {
+      const db = openIndex(dir, true);
+      try {
+        if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='note_link'").get()) {
+          return db.prepare('SELECT successor FROM note_link WHERE previous=? ORDER BY successor')
+            .all(id).map(row => String(row.successor));
+        }
+      } finally { db.close(); }
+    }
+    return ids(dir, this.counters).filter(other => scanFile(dir, other)?.supersedes.includes(id));
   }
 
-  private view(meta: Meta, supersededBy: string[], superseded = supersededBy.length > 0) {
+  /**
+   * The reason the predecessor links of a note cannot be indexed, or undefined.
+   * reconciliation.ts enforces the same two rules while it builds the index; an editor needs
+   * them before it writes, so a repair cannot silently drop the file it just saved.
+   */
+  private relationProblem(dir: string, note: Pick<Note, 'id' | 'supersedes'>): string | undefined {
+    const visiting = new Set([note.id]);
+    const walk = (previousIds: readonly string[]): string | undefined => {
+      for (const previousId of previousIds) {
+        if (visiting.has(previousId)) return 'supersession cycle at ' + previousId;
+        const previous = scanFile(dir, previousId);
+        if (!previous) return 'missing predecessor: ' + previousId;
+        visiting.add(previousId);
+        const problem = walk(previous.supersedes);
+        visiting.delete(previousId);
+        if (problem) return problem;
+      }
+      return undefined;
+    };
+    return walk(note.supersedes);
+  }
+
+  private view(meta: Meta, supersededBy: string[], superseded = supersededBy.length > 0, check = true) {
     const { requestKey: _request, ...publicMeta } = meta;
-    return { kind: 'note' as const, ...publicMeta, status: superseded ? 'superseded' as const : meta.status,
-      supersededBy, ...freshness(meta) };
+    return { kind: 'note' as const, ...publicMeta,
+      provenance: meta.provenance ?? unknownProvenance(),
+      status: superseded ? 'superseded' as const : meta.status,
+      supersededBy, ...(check ? freshness(meta, this.counters) : uncheckedFreshness()) };
   }
 
   /** Reindex changed Markdown. Files that no longer parse are returned, never thrown. */
-  sync(): Broken[] {
+  sync(options: { full?: boolean } = {}): Broken[] {
+    if (options.full === false) return [];
     const invalid: Pending['invalid'] = {};
     for (const dir of this.stores()) {
       const index = join(dir,'index.sqlite');
-      if (!existsSync(index) && !ids(dir).length) continue;
+      if (!existsSync(index) && !ids(dir, this.counters).length) continue;
       // Inspect existing global handles read-only. Open a writer only for actual source changes.
       if (existsSync(index)) {
         const reader = openIndex(dir,true);
         try {
-          const snapshot = collect(reader,dir);
+          const snapshot = collect(reader, dir, false, undefined, this.counters);
           Object.assign(invalid,snapshot.invalid);
           if (!snapshot.removed.length && !snapshot.upserts.length) continue;
         } finally { reader.close(); }
@@ -294,14 +165,17 @@ export class Notes {
         const version = db.prepare('PRAGMA data_version');
         for (let attempt=0; attempt<3; attempt++) {
           const start=version.get()?.data_version;
-          const snapshot=collect(db,dir);
+          const snapshot = collect(db, dir, false, undefined, this.counters);
           Object.assign(invalid,snapshot.invalid);
           if (!snapshot.removed.length && !snapshot.upserts.length) break;
+          const transactionStarted = performance.now();
           db.exec('BEGIN IMMEDIATE');
           if (start!==version.get()?.data_version){db.exec('ROLLBACK');continue;}
           schema(db);
           apply(db,snapshot);
           db.exec('COMMIT');
+          this.counters.writeTransactions++;
+          this.counters.writeTransactionMs += performance.now() - transactionStarted;
           break;
         }
       } finally { db.close(); }
@@ -317,31 +191,40 @@ export class Notes {
     const since = typeof params.since === 'string' ? Date.parse(params.since) : params.since;
     if (since !== undefined && !Number.isFinite(since)) throw Error('Invalid since timestamp');
     const limit = Math.min(nonnegative(params.limit, 20), 100);
+    const status = params.status ?? 'active';
+    const filters = {
+      scope: params.scope ?? null, noteKind: params.noteKind ?? null, id: params.id ?? null,
+      touched: touched ?? null, since: since === undefined ? null : new Date(since).toISOString(), status,
+    };
+    const predicates = `
+      (:scope IS NULL OR json_extract(meta,'$.scope')=:scope)
+      AND (:noteKind IS NULL OR json_extract(meta,'$.noteKind')=:noteKind)
+      AND (:id IS NULL OR id=:id)
+      AND (:touched IS NULL OR EXISTS(SELECT 1 FROM json_each(meta,'$.files') WHERE value=:touched))
+      AND (:since IS NULL OR json_extract(meta,'$.createdAt')>=:since)
+      AND (:status='all' OR :status=CASE WHEN EXISTS(SELECT 1 FROM note_link WHERE previous=note_meta.id)
+        THEN 'superseded' ELSE json_extract(meta,'$.status') END)`;
     for (const dir of this.stores()) {
       if (!existsSync(join(dir, 'index.sqlite'))) continue;
       const db = openIndex(dir, true);
       try {
         if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='note_meta'").get()) continue;
         db.exec('BEGIN');
-        const scores = candidates(db, 'note_fts', params.query ?? '', 500);
-        const at = db.prepare('SELECT rowid,meta FROM note_meta WHERE rowid=?');
-        const status = params.status ?? 'active';
-        const rows = scores ? Array.from(scores.keys(), rowid => at.get(rowid)) : db.prepare(`
-          SELECT rowid,meta FROM note_meta WHERE
-            CASE WHEN :global THEN json_extract(meta,'$.scope')='global' ELSE (
-              json_extract(meta,'$.scope')='workspace' OR (json_extract(meta,'$.scope')='project'
-                AND json_extract(meta,'$.anchor.projectRoot')=:project)) END
-            AND (:scope IS NULL OR json_extract(meta,'$.scope')=:scope)
-            AND (:noteKind IS NULL OR json_extract(meta,'$.noteKind')=:noteKind)
-            AND (:id IS NULL OR id=:id)
-            AND (:touched IS NULL OR EXISTS(SELECT 1 FROM json_each(meta,'$.files') WHERE value=:touched))
-            AND (:since IS NULL OR json_extract(meta,'$.createdAt')>=:since)
-            AND (:status='all' OR :status=CASE WHEN EXISTS(SELECT 1 FROM note_link WHERE previous=note_meta.id)
-              THEN 'superseded' ELSE json_extract(meta,'$.status') END)
-          ORDER BY json_extract(meta,'$.createdAt') DESC,id LIMIT :limit
-        `).all({ global: Number(dir === this.identity.global), project: this.identity.projectRoot,
-          scope: params.scope ?? null, noteKind: params.noteKind ?? null, id: params.id ?? null,
-          touched: touched ?? null, since: since === undefined ? null : new Date(since).toISOString(), status, limit });
+        const visibility = dir === this.identity.global
+          ? "json_extract(meta,'$.scope')='global'"
+          : `(json_extract(meta,'$.scope')='workspace' OR (json_extract(meta,'$.scope')='project'
+              AND json_extract(meta,'$.anchor.projectRoot')=:project))`;
+        const where = visibility + ' AND ' + predicates;
+        const bindings = { ...filters, ...(dir === this.identity.global ? {} : { project: this.identity.projectRoot }) };
+        const hasQuery = Boolean(params.query?.trim());
+        const rows: Record<string, unknown>[] = hasQuery
+          ? matchingRows(db, 'note_fts', params.query!, {
+              join: 'JOIN note_meta ON note_meta.rowid=note_fts.rowid', select: 'note_meta.meta AS meta', where, params: bindings,
+            })
+          : db.prepare('SELECT rowid,meta FROM note_meta WHERE ' + where +
+              " ORDER BY json_extract(meta,'$.createdAt') DESC,id LIMIT :limit")
+              .all({ ...bindings, limit });
+        const tokens = hasQuery ? queryTokens(params.query!) : [];
         const linksFor = db.prepare('SELECT successor FROM note_link WHERE previous=? ORDER BY successor');
         const metaFor = db.prepare('SELECT meta FROM note_meta WHERE id=?');
         const visibleLink = (id: string) => {
@@ -349,18 +232,16 @@ export class Notes {
           return row && this.visible(JSON.parse(String(row.meta)) as Meta, dir);
         };
         for (const row of rows) {
-          if (!row) continue;
           const meta = JSON.parse(String(row.meta)) as Meta;
-          if (seen.has(meta.id) || !this.visible(meta, dir)) continue;
-          seen.add(meta.id);
-          if (params.id && params.id !== meta.id || params.scope && params.scope !== meta.scope ||
-              params.noteKind && params.noteKind !== meta.noteKind || touched && !meta.files.includes(touched) ||
-              since !== undefined && Date.parse(meta.createdAt) < since) continue;
+          if (seen.has(meta.id)) throw Error('Conflicting note id in local and global stores: ' + meta.id);
           const links = linksFor.all(meta.id).map(link => String(link.successor));
           const effective = links.length ? 'superseded' : meta.status;
-          if (status !== 'all' && effective !== status) continue;
-          results.push({ meta: { ...meta, supersedes: meta.supersedes.filter(visibleLink) },
-            links: links.filter(visibleLink), superseded: effective === 'superseded', score: scores?.get(Number(row.rowid)) ?? 0 });
+          seen.add(meta.id);
+          results.push({
+            meta: { ...meta, supersedes: meta.supersedes.filter(visibleLink) },
+            links: links.filter(visibleLink), superseded: effective === 'superseded',
+            score: hasQuery ? scoreCandidate(row as { chars: unknown; grams: unknown }, tokens) : 0,
+          });
         }
       } finally { db.close(); }
     }
@@ -368,9 +249,13 @@ export class Notes {
       a.meta.id.localeCompare(b.meta.id)).slice(0, limit).map(({ meta, links, superseded }) => {
         // A handle carries what identifies a note. Byte provenance stays in the detail read,
         // so a page of handles fits the model text cap.
-        const handle = this.view(meta, links, superseded);
+        const handle = this.view(meta, links, superseded, false);
         return { ...handle, anchor: { ...handle.anchor, fileStamps: [] } };
       });
+  }
+
+  private handoffCountIn(db: DatabaseSync): number {
+    return Number(db.prepare(projectHandoffCountSql).get(this.identity.projectRoot)?.n ?? 0);
   }
 
   handoffCount() {
@@ -379,10 +264,29 @@ export class Notes {
     const db = openIndex(dir, true);
     try {
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='note_meta'").get()) return 0;
-      return Number(db.prepare(`SELECT count(*) AS n FROM note_meta
-        WHERE json_extract(meta,'$.scope')='project' AND json_extract(meta,'$.noteKind')='handoff'
-          AND json_extract(meta,'$.status')='active' AND json_extract(meta,'$.anchor.projectRoot')=?
-          AND NOT EXISTS(SELECT 1 FROM note_link WHERE previous=note_meta.id)`).get(this.identity.projectRoot)?.n ?? 0);
+      return this.handoffCountIn(db);
+    } finally { db.close(); }
+  }
+
+  /** The exact, stable project-handoff set represented by the footer count. */
+  handoffs(params: { offset?: number; limit?: number } = {}) {
+    const offset = nonnegative(params.offset, 0);
+    const limit = Math.max(1, Math.min(nonnegative(params.limit, 30), 30));
+    const empty = { notes: [] as ReturnType<Notes['search']>, total: 0, offset, nextOffset: null as number | null };
+    const dir = this.identity.root;
+    if (!existsSync(join(dir, 'index.sqlite'))) return empty;
+    const db = openIndex(dir, true);
+    try {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='note_meta'").get()) return empty;
+      db.exec('BEGIN');
+      const total = this.handoffCountIn(db);
+      const rows = db.prepare(projectHandoffPageSql).all(this.identity.projectRoot, limit, offset);
+      const notes = rows.map(row => {
+        const meta = JSON.parse(String(row.meta)) as Meta;
+        const handle = this.view(meta, [], false, false);
+        return { ...handle, anchor: { ...handle.anchor, fileStamps: [] } };
+      });
+      return { notes, total, offset, nextOffset: offset + notes.length < total ? offset + notes.length : null };
     } finally { db.close(); }
   }
 
@@ -391,7 +295,8 @@ export class Notes {
   stats() {
     const byScope = { project: 0, workspace: 0, global: 0 };
     const broken: Broken[] = [];
-    for (const dir of this.stores()) for (const id of ids(dir)) {
+    const conflicts: string[] = [];
+    for (const dir of this.stores()) for (const id of ids(dir, this.counters)) {
       let note: Note | undefined;
       try { note = readFile(dir, id); }
       catch (error) {
@@ -399,14 +304,25 @@ export class Notes {
         broken.push({id, reason: error.message});
         continue;
       }
-      if (note && this.visible(note, dir) && this.locate(id)?.dir === dir) byScope[note.scope]++;
+      if (note && this.stores().some(other => other !== dir && existsSync(file(other, id)))) {
+        if (!conflicts.includes(id)) conflicts.push(id);
+      } else if (note) {
+        // A relation the index refuses is reported under the same reason sync reports, so
+        // /record stats never counts a note that search cannot return.
+        const problem = this.relationProblem(dir, note);
+        if (problem) broken.push({ id, reason: new CorruptNote(id, file(dir, id) + ' (' + problem + ')').message });
+        else if (this.visible(note, dir)) byScope[note.scope]++;
+      }
     }
-    return { notes: byScope.project + byScope.workspace + byScope.global, byScope, handoffs: this.handoffCount(), broken };
+    return { notes: byScope.project + byScope.workspace + byScope.global, byScope,
+      handoffs: this.handoffCount(), broken, conflicts };
   }
 
   /** Locate a note for editing. A file that no longer parses still resolves, so its header can be repaired here. */
   private editTarget(id: string): { dir: string; note?: Note } {
-    for (const dir of this.stores()) {
+    const locations = this.stores().filter(dir => existsSync(file(dir, id)));
+    if (locations.length > 1) throw Error('Conflicting note id in local and global stores: ' + id);
+    for (const dir of locations) {
       if (!existsSync(file(dir, id))) continue;
       let note: Note | undefined;
       try { note = readFile(dir, id); }
@@ -429,11 +345,21 @@ export class Notes {
         throw Error('Edit only the title, tags, and body');
       }
       if (note) {
-        const { title: _title, tags: _tags, body: _body, ...original } = note;
-        if (JSON.stringify(rest) !== JSON.stringify(original)) throw Error('Edit only the title, tags, and body');
+        const { title: _title, tags: _tags, body: _body, supersedes: previous, ...original } = note;
+        const { supersedes: repair, ...other } = rest;
+        // A relation the index refuses is the one header field an edit may repair; every other
+        // header field stays owned by the operation that wrote it.
+        const broken = this.relationProblem(dir, note) !== undefined;
+        if (JSON.stringify(other) !== JSON.stringify(original) ||
+            (!broken && JSON.stringify(repair) !== JSON.stringify(previous))) {
+          throw Error('Edit only the title, tags, and body');
+        }
       }
       // `note` is absent only for a repaired file, and there the editor owns the whole header.
-      const changed = { ...(note ?? proposed), title, tags, body, updatedAt: new Date().toISOString() };
+      const problem = this.relationProblem(dir, proposed);
+      if (problem) throw Error('Cannot index note ' + id + ': ' + problem);
+      const changed = { ...(note ?? proposed), title, tags, body, supersedes: proposed.supersedes,
+        updatedAt: new Date().toISOString() };
       this.emit(dir, changed);
       return source(changed);
     },false,selected.dir===this.identity.global?this.stores():[this.identity.root]);
@@ -460,7 +386,7 @@ export class Notes {
 
   /** The note a request key already owns, if any. Read-only, so a retry can be answered before the lock. */
   private findRequest(requestKey: string): string | undefined {
-    for (const dir of this.stores()) for (const id of ids(dir)) {
+    for (const dir of this.stores()) for (const id of ids(dir, this.counters)) {
       const note = scanFile(dir, id);
       if (note?.requestKey === requestKey) {
         if (!this.visible(note, dir)) throw Error('Request already owns a note in another scope');
@@ -469,7 +395,7 @@ export class Notes {
     }
   }
 
-  save(params: Params, session: Session) {
+  save(params: Params, session: Session, options: { author?: 'agent' | 'human' } = {}) {
     const scope = (params.scope ?? 'project') as Scope;
     const noteKind = params.noteKind as Meta['noteKind'];
     const title = params.title;
@@ -490,7 +416,8 @@ export class Notes {
     const anchor: Meta['anchor'] = scope === 'global' ?
       { sessionId: null, leafEntryId: null, cwd: null, projectRoot: null, vcs: null, fileStamps: [] } :
       { sessionId: session.sessionId, leafEntryId: session.leafEntryId ?? null, cwd: this.identity.cwd,
-        projectRoot: this.identity.projectRoot, vcs: revision(this.identity.projectRoot), fileStamps: files.map(stamp) };
+        projectRoot: this.identity.projectRoot, vcs: revision(this.identity.projectRoot),
+        fileStamps: files.map(path => stamp(path, this.counters)) };
     const id = this.write(() => {
       const owned = requestKey === undefined ? undefined : this.findRequest(requestKey);
       if (owned) return owned;
@@ -508,11 +435,47 @@ export class Notes {
       while (this.stores().some(store => existsSync(file(store, created)) || existsSync(file(store, created) + '.purged')));
       const now = new Date().toISOString();
       // The new file publishes all supersession edges together. Old Markdown bodies are never rewritten.
+      const authorship = provenance(options.author ?? 'agent', session);
+      if (scope === 'global') authorship.evidence = [];
       this.emit(dir, { id: created, scope, noteKind, title, body, files, tags: params.tags ?? [],
-        supersedes, requestKey, status: 'active', createdAt: now, updatedAt: now, anchor });
+        supersedes, requestKey, provenance: authorship, status: 'active', createdAt: now, updatedAt: now, anchor });
       return created;
     },false,scope==='global'?this.stores():[this.identity.root]);
     return this.read({ id });
+  }
+
+  publicationPreview(id: string) {
+    const found = this.locate(id);
+    if (!found) throw Error('Note not found: ' + id);
+    const { note } = found;
+    return { target: 'global' as const, sourceId: id, noteKind: note.noteKind,
+      title: note.title, tags: note.tags, body: note.body };
+  }
+
+  /** Publish an independent global copy. The source and all of its local relationships stay untouched. */
+  publish(id: string, request?: string) {
+    const found = this.locate(id);
+    if (!found) throw Error('Note not found: ' + id);
+    const source = found.note;
+    if (source.scope === 'global') throw Error('Note is already global: ' + id);
+    // The source version identifies a default intent; an explicit request can additionally namespace it.
+    const requestKey = digest(JSON.stringify(['publish', this.identity.realm, id, source.updatedAt, request ?? '']));
+    const shared = this.write(() => {
+      const owned = this.findRequest(requestKey);
+      if (owned) return owned;
+      let created: string;
+      do { created = 'rec_' + randomBytes(4).toString('hex'); }
+      while (this.stores().some(store => existsSync(file(store, created)) || existsSync(file(store, created) + '.purged')));
+      const now = new Date().toISOString();
+      const authorship = { ...(source.provenance ?? unknownProvenance()), evidence: [] };
+      this.emit(this.identity.global, {
+        ...source, id: created, scope: 'global', files: [], supersedes: [], requestKey,
+        provenance: authorship, anchor: { sessionId: null, leafEntryId: null, cwd: null, projectRoot: null, vcs: null, fileStamps: [] },
+        createdAt: now, updatedAt: now,
+      });
+      return created;
+    }, false, [this.identity.global]);
+    return this.read({ id: shared });
   }
 
   update(params: Params) {
@@ -540,12 +503,7 @@ export class Notes {
         case 'promote': {
           const scope = params.scope as Scope;
           if (!scopes.includes(scope) || scopes.indexOf(scope) <= scopes.indexOf(note.scope)) throw Error('Promotion must widen scope');
-          if (scope === 'global') {
-            if (note.supersedes.length || successors.length) throw Error('Global promotion cannot carry realm supersession links');
-            if (note.files.length) throw Error('Global notes cannot anchor local files');
-            target = this.identity.global;
-            note.anchor = { sessionId: null, leafEntryId: null, cwd: null, projectRoot: null, vcs: null, fileStamps: [] };
-          }
+          if (scope === 'global') throw Error('Global sharing requires the reviewed publish operation');
           note.scope = scope;
           break;
         }
@@ -558,14 +516,20 @@ export class Notes {
           const marker = openSync(file(dir, id) + '.purged', 'a', 0o600);
           closeSync(marker);
           unlinkSync(file(dir, id));
+          this.touchedIn(dir).add(id);
           flushDirectory(join(dir, 'notes'));
           return { id, purged: true as const };
         }
         default: throw Error('Unknown note action');
       }
+      // A lifecycle change must not take a note out of the index. The file stays on disk and
+      // /record edit can still repair the relation, so fail before the Markdown is rewritten.
+      const problem = this.relationProblem(dir, note);
+      if (problem) throw Error('Cannot index note ' + id + ': ' + problem);
       this.emit(target, { ...note, updatedAt: new Date().toISOString() });
       if (target !== dir) {
         unlinkSync(file(dir, id));
+        this.touchedIn(dir).add(id);
         flushDirectory(join(dir, 'notes'));
       }
     },false,writesGlobal?this.stores():[this.identity.root]);
