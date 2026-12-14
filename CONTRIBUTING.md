@@ -30,20 +30,22 @@ The host packages are also declared in `peerDependencies` with a `*` range, whic
 | Command | What it does |
 |---|---|
 | `npm install` | Installs the dev toolchain from `package-lock.json`. |
-| `npm run verify` | `npm run typecheck`, then the full test suite. Run this before every pull request. |
-| `npm run typecheck` | `tsc --noEmit` over `src/` and `test/`. |
+| `npm run verify` | Typecheck, the full test suite, then bilingual design-document checks. Run this before every pull request. |
+| `npm run typecheck` | `tsc --noEmit` over `src/`, `test/` and `scripts/`. |
+| `npm run docs:check` | Checks seven bilingual chapters, frontmatter, tracked paths, relative links, code fences and R/C identifiers. |
 | `npm test` | The full suite through Node's built-in runner. |
 | `npm run pack:check` | Lists the files the published tarball would contain. |
+| `npm run benchmark` | Runs isolated 100/5,000/50,000-note measurements. Set `RECORD_BENCHMARK_SIZES=100,5000` for a shorter run; no user record store is touched. |
 | `npm publish` | Runs `verify` first, then uploads. Only the release workflow should do this. |
 
 The suite never calls a model and needs no credentials. It works on temporary directories, so running it inside a real repository leaves no state behind.
 
 ## What a change needs
 
-- **A test that fails before the change.** The suite asserts on real files, real SQLite rows and real JSONL tails, so a fix without a test is a fix nobody can regress. `test/traces.test.ts` and `test/notes.test.ts` hold the fixtures.
+- **A test that fails before the change.** The suite asserts on real files, real SQLite rows and real JSONL tails, so a fix without a test is a fix nobody can regress. `test/traces.test.ts` and `test/notes.test.ts` hold the fixtures; `test/properties.test.ts` covers cross-project retrieval invariants.
 - **A changelog entry** under `[Unreleased]` in `CHANGELOG.md`, using the Keep a Changelog sections: Added, Changed, Removed, Fixed, Security.
 - **Both READMEs** when user-visible behaviour changes: `README.md` and `README.zh-CN.md` are maintained in parallel.
-- **The design docs** when a contract moves: `docs/design/01-overview.md` carries the numbered contracts, and `docs/design/zh-CN/` mirrors it heading for heading.
+- **The design docs** when a contract moves: `docs/design/01-overview.md` carries the numbered contracts, all seven English chapters carry accurate `tracks` paths, and `docs/design/zh-CN/` mirrors them heading for heading.
 - **An SPDX header** on new files under `src/` and `test/`: `// SPDX-FileCopyrightText: 2026 Zhuocheng-Lang` and `// SPDX-License-Identifier: MPL-2.0`.
 - **No new runtime dependency.** The storage layer is `node:sqlite` and `node:fs` only, and that is part of what the package promises.
 

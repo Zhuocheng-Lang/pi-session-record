@@ -52,7 +52,9 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
     "pack:check": "npm pack --dry-run",
-    "verify": "npm run typecheck && npm test",
+    "benchmark": "node scripts/benchmark.ts",
+    "docs:check": "node scripts/check-docs.ts",
+    "verify": "npm run typecheck && npm test && npm run docs:check",
     "prepublishOnly": "npm run verify"
   },
   "peerDependencies": {

@@ -47,6 +47,9 @@ jobs:
       - name: Test
         run: npm test
 
+      - name: Check bilingual design documentation
+        run: npm run docs:check
+
       # Prints the published file list. A files entry that stopped matching the
       # extension, the license or the docs shows up here.
       - name: Check the published tarball
